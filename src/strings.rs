@@ -1193,7 +1193,7 @@ pub(crate) fn build_with_limits(
         | crate::native_view::ImageSource::FilesetX1 { parent, .. } => {
             nav_format::open_source(crate::native_view::ImageSource::Native(parent))?
         }
-        source => nav_format::open_source(source)?,
+        source => nav_format::open_mapped(source)?,
     };
     let (mut source, origin) = match opened {
         Opened::Image(source, origin) => (source, origin),
@@ -2091,22 +2091,30 @@ const BUILD_REFERENCES: &str = "Run prepare_sweep, then run_sweep_slice until pe
 const REPLACED_INDEX_RETRIES: usize = 3;
 
 const UNSUPPORTED_REFERENCES: &str = "The reference index records data references for x86-64, \
-     AArch64 and RISC-V code only, so the users of a string in this image cannot be listed. Look \
-     for the string's address in the pseudocode or instructions of candidate functions \
-     (decompile_at, read_function).";
+     AArch64, RISC-V and 32-bit ARM code only (Game Boy Advance images excepted), so the users of \
+     a string in this image cannot be listed. Look for the string's address in the pseudocode or \
+     instructions of candidate functions (decompile_at, read_function).";
 
 /// Whether the reference index has no data references for the code of an
 /// image, by its format and architecture as the string index names them. The
 /// quick reference scan behind the one-call tools has them for more
 /// instruction sets.
 fn lacks_data_references(format: &str, architecture: &str) -> bool {
-    !crate::analysis::InstructionSet::for_format(format, architecture)
-        .is_some_and(references::reads_data_references)
+    format == crate::gba::FORMAT
+        || !crate::analysis::InstructionSet::for_format(format, architecture)
+            .is_some_and(references::reads_data_references)
+}
+
+/// Whether an index has the data references of an image: it was built with them
+/// and, for `arm32` code, by a version that reads them there.
+fn has_data_references(metadata: &references::ReferenceMetadata, arm32: bool) -> bool {
+    metadata.schema_version == 4 && (metadata.arm32_data || !arm32)
 }
 
 /// What an index that is not complete says of the strings of a page, with what
 /// it leaves out.
-fn partial_references_note(coverage: &references::ReferenceCoverage) -> String {
+fn partial_references_note(metadata: &references::ReferenceMetadata) -> String {
+    let coverage = &metadata.coverage;
     let mut missing = Vec::new();
     let mut count = |number: u64, what: &str| {
         if number != 0 {
@@ -2137,6 +2145,11 @@ fn partial_references_note(coverage: &references::ReferenceCoverage) -> String {
         coverage.unresolved_direct_sites as u64,
         "direct jumps and calls it could not follow",
     );
+    if metadata.arm32_data {
+        missing.push(
+            "uses whose address the 32-bit ARM code does not build in one straight run".to_owned(),
+        );
+    }
     let missing = if missing.is_empty() {
         "the search for functions was not complete".to_owned()
     } else {
@@ -2151,8 +2164,13 @@ fn partial_references_note(coverage: &references::ReferenceCoverage) -> String {
 /// Choose the data-reference index that covers the most graphs, among every
 /// reference index file of the binary however many there are (the store
 /// catalog's listing is cut, this is not). Of equals, an index that stopped
-/// at no bound comes first, then the first in ID order.
-pub fn find_data_reference_index(root: &Path, binary_id: &str) -> Result<ReferenceIndexSummary> {
+/// at no bound comes first, then the first in ID order. For an image of `arm32`
+/// code only an index with the data references of such code counts.
+pub fn find_data_reference_index(
+    root: &Path,
+    binary_id: &str,
+    arm32: bool,
+) -> Result<ReferenceIndexSummary> {
     validate_binary_id(binary_id)?;
     let mut readable = 0;
     let mut best: Option<references::ReferenceIndex> = None;
@@ -2169,7 +2187,7 @@ pub fn find_data_reference_index(root: &Path, binary_id: &str) -> Result<Referen
                     index.index_id.clone(),
                 )
             };
-            if index.metadata.schema_version == 4
+            if has_data_references(&index.metadata, arm32)
                 && best.as_ref().is_none_or(|best| rank(&index) < rank(best))
             {
                 best = Some(index);
@@ -2228,6 +2246,7 @@ pub fn references_to_strings(
         &strings.index.metadata.format,
         &strings.index.metadata.architecture,
     );
+    let arm32 = strings.index.metadata.architecture == "arm";
     let mut summary = match reference_index_id {
         _ if unsupported => ReferenceIndexSummary {
             state: ReferenceIndexState::UnsupportedArchitecture,
@@ -2236,7 +2255,7 @@ pub fn references_to_strings(
         },
         Some(index_id) => {
             let index = references::describe(root, binary_id, index_id)?;
-            if index.metadata.schema_version == 4 {
+            if has_data_references(&index.metadata, arm32) {
                 ReferenceIndexSummary {
                     state: ReferenceIndexState::Ready,
                     index: Some(index),
@@ -2250,7 +2269,7 @@ pub fn references_to_strings(
                 }
             }
         }
-        None => find_data_reference_index(root, binary_id)?,
+        None => find_data_reference_index(root, binary_id, arm32)?,
     };
     // Opened at the first string that has an address, and once for all of
     // them: opening reads and verifies the index's whole manifest.
@@ -2275,7 +2294,7 @@ pub fn references_to_strings(
                     break;
                 }
                 Err(_) if references::is_absent(root, binary_id, &index.index_id) => {
-                    summary = find_data_reference_index(root, binary_id)?;
+                    summary = find_data_reference_index(root, binary_id, arm32)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -2350,7 +2369,7 @@ pub fn references_to_strings(
     Ok(StringReferencePage {
         references_note: ready
             .filter(|_| !is_complete)
-            .map(|index| partial_references_note(&index.metadata.coverage)),
+            .map(|index| partial_references_note(&index.metadata)),
         status: match ready {
             Some(index) => serde_json::to_value(index.metadata.status)?
                 .as_str()
@@ -3241,6 +3260,8 @@ mod tests {
             ("macho", "aarch64"),
             ("elf", "riscv64"),
             ("elf", "riscv32"),
+            ("elf", "arm"),
+            ("raw_firmware", "arm"),
         ] {
             assert!(
                 !lacks_data_references(format, architecture),
@@ -3251,8 +3272,7 @@ mod tests {
             ("elf", "i386"),
             ("pe", "i386"),
             (crate::ne::FORMAT, "x86_16"),
-            ("elf", "arm"),
-            ("raw_firmware", "arm"),
+            (crate::gba::FORMAT, "arm"),
             ("elf", "mipsel"),
             ("elf", "mips-r5900"),
             ("elf", "mips32"),
@@ -3395,6 +3415,88 @@ mod tests {
         assert!(listed.iter().all(|row| row.text != "rw-string"));
         // Each budget produced its own content-addressed index.
         assert_eq!(list_indexes(root, &binary_id).unwrap().len(), 3);
+    }
+
+    /// A reference index of ARM32 code that a release up to 0.2.6 built with
+    /// data references has none of that code. It is not used, and a build from
+    /// the same sweep takes its place.
+    #[test]
+    fn an_older_reference_index_of_arm32_code_is_not_used() {
+        use crate::{discovery::DiscoveryLimits, sweep};
+
+        let scratch = fixtures::Scratch::new("strings-xref-older-arm");
+        let root = &scratch.0;
+        let bytes = include_bytes!("../tests/fixtures/arm32_strings/thumb-shared.elf");
+        let (binary_id, index) = built(root, bytes);
+        let query = StringQuery {
+            contains: Some("config.dat".to_owned()),
+            ..StringQuery::default()
+        };
+        let join = |reference_index: Option<&str>| {
+            references_to_strings(
+                root,
+                &binary_id,
+                &index.index_id,
+                reference_index,
+                &query,
+                0,
+                4,
+                8,
+            )
+            .unwrap()
+        };
+        let prepared = sweep::prepare_sweep(root, &binary_id, DiscoveryLimits::default()).unwrap();
+        while sweep::run_sweep_slice(root, &binary_id, &prepared.sweep_id, 8)
+            .unwrap()
+            .pending
+            > 0
+        {}
+        let build =
+            || references::build_with_options(root, &binary_id, &prepared.sweep_id, true).unwrap();
+        let current = build();
+        assert!(current.metadata.arm32_data);
+        assert_ne!(current.metadata.coverage.data_references, 0);
+        let found = join(None);
+        assert_eq!(found.status, "partial");
+        assert_eq!(found.strings[0].reference_total, 1);
+
+        // The file without the word that tells it apart.
+        let directory = object_directory(root, &binary_id, false).unwrap();
+        let path = |id: &str| directory.join(format!("references-{id}.bin"));
+        let file = std::fs::read(path(&current.index_id)).unwrap();
+        let (rest, magic) = file.split_at(file.len() - 8);
+        let (rest, length) = rest.split_at(rest.len() - 8);
+        let length = u64::from_le_bytes(length.try_into().unwrap()) as usize;
+        let (rows, manifest) = rest.split_at(rest.len() - length);
+        let manifest = std::str::from_utf8(manifest)
+            .unwrap()
+            .replace(",\"arm32_data\":true", "");
+        assert_eq!(manifest.len() + 18, length);
+        let older = format!("{:x}", Sha256::digest(&manifest));
+        let mut file = rows.to_vec();
+        file.extend_from_slice(manifest.as_bytes());
+        file.extend_from_slice(&(manifest.len() as u64).to_le_bytes());
+        file.extend_from_slice(magic);
+        std::fs::write(path(&older), file).unwrap();
+        std::fs::remove_file(path(&current.index_id)).unwrap();
+        assert!(
+            !references::describe(root, &binary_id, &older)
+                .unwrap()
+                .metadata
+                .arm32_data
+        );
+        for reference_index in [None, Some(older.as_str())] {
+            let found = join(reference_index);
+            assert_eq!(found.status, "index_not_built");
+            assert_eq!(
+                found.reference_index.state,
+                ReferenceIndexState::NoDataReferences
+            );
+            assert!(found.reference_index.next.is_some());
+        }
+        assert_eq!(build().index_id, current.index_id);
+        assert!(!path(&older).exists());
+        assert_eq!(join(None).strings[0].reference_total, 1);
     }
 
     #[test]

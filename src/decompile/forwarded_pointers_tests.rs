@@ -109,6 +109,7 @@ fn a_forwarded_parameter_takes_the_type_its_callees_agree_on() {
             | profile::ITANIUM_NAMES_PROFILE_OFFSET
             | profile::OUTPUTS_025_PROFILE_OFFSET
             | profile::OUTPUTS_026_PROFILE_OFFSET
+            | profile::OUTPUTS_027_PROFILE_OFFSET
     );
     let (before, text) = (old.decompilation.text(), new.decompilation.text());
     assert!(before.contains("(uint64_t rdi)"), "{before}");

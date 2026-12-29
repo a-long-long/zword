@@ -147,6 +147,14 @@ fn one_call_commands_take_the_default_or_the_named_slice() {
     assert_eq!(default["input"]["binary_id"], container, "{default}");
     assert_ne!(default["binary_id"], container);
 
+    // decompile-at takes the same slice, by the path and by the ID.
+    for target in [path, container.as_str().unwrap()] {
+        let at = ok(&store, &["decompile-at", target, "0x100000390"]);
+        assert_eq!(at["image_selection"]["slice_index"], 1, "{at}");
+        assert_eq!(at["binary_id"], default["binary_id"], "{at}");
+        assert!(at.to_string().contains("add_one"), "{at}");
+    }
+
     let x86 = ok(&store, &["find-function", path, "--image", "0", "_main"]);
     assert_eq!(x86["image_selection"]["architecture"], "x86_64", "{x86}");
     assert_eq!(x86["image_selection"]["selected_by"], "request");
@@ -192,6 +200,54 @@ fn one_call_commands_take_the_default_or_the_named_slice() {
             .contains("0: x86_64, 1: arm64e, 2: arm64e.x1"),
         "{missing}"
     );
+}
+
+/// Rows that cannot be written while the sweep runs are read from the store
+/// behind it, and standard error says why. Address, status and text of each row
+/// are the same; the row of a function that was analyzed on its own names the
+/// records of that analysis.
+#[test]
+fn an_export_says_why_it_reads_the_store() {
+    let scratch = fixtures::Scratch::new("universal-export-reason");
+    let path = fixtures::write(&scratch.0, UNIVERSAL);
+    let path = path.to_str().unwrap();
+    let export = |store: &str| {
+        let output = scratch.0.join(format!("{store}.tsv"));
+        let done = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args(["sweep-export", path, "--workers", "1", "--output"])
+            .arg(&output)
+            .arg("--store")
+            .arg(scratch.0.join(store))
+            .answer()
+            .expect("running zword");
+        assert!(done.status.success(), "{done:?}");
+        let events = String::from_utf8(done.stderr).unwrap();
+        let mut events = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == "export_from_store");
+        let reason = events
+            .next()
+            .map(|event| event["reason"].as_str().unwrap().to_owned());
+        (std::fs::read_to_string(output).unwrap(), reason)
+    };
+    let (rows, reason) = export("fresh");
+    assert_eq!(reason, None);
+    // One function analyzed on its own before the sweep.
+    ok(
+        &scratch.0.join("asked"),
+        &["decompile-at", path, "0x100000390"],
+    );
+    let (asked, reason) = export("asked");
+    let texts = |rows: &str| -> Vec<Vec<String>> {
+        rows.lines()
+            .map(|row| row.split('\t').take(3).map(str::to_owned).collect())
+            .collect()
+    };
+    assert_eq!(texts(&rows).len(), 3, "{rows}");
+    assert_eq!(texts(&asked), texts(&rows));
+    let reason = reason.expect("a reason");
+    assert!(reason.contains("analyzed one by one"), "{reason}");
 }
 
 /// Slice `index` of the fixture as a thin file (`lipo -thin`): its fat

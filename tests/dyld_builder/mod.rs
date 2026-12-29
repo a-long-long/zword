@@ -130,6 +130,9 @@ pub struct Spec {
     /// The strings of Objective-C classes and a list of method lists in a
     /// fourth subcache, as in current caches.
     pub shared_names: bool,
+    /// With `shared_names`: the types of `doThing` count from the selector
+    /// base, as its name does.
+    pub direct_types: bool,
     /// Cache-local symbols in a `.symbols` file instead of the main file.
     pub symbols_file: bool,
     /// Header layout before `mappingWithSlide` (mappingOffset 0x138).
@@ -146,6 +149,7 @@ impl Spec {
             split: false,
             unused_subcache: false,
             shared_names: false,
+            direct_types: false,
             symbols_file: false,
             legacy_header: slide == Slide::V1Legacy,
             padding: 0,
@@ -163,6 +167,10 @@ impl Spec {
     pub fn shared_names(mut self) -> Self {
         self.shared_names = true;
         self.unused_subcache()
+    }
+    pub fn direct_types(mut self) -> Self {
+        self.direct_types = true;
+        self.shared_names()
     }
     /// The addresses of the selector strings `doThing` and `init`.
     pub fn selectors(&self) -> (u64, u64) {
@@ -931,6 +939,11 @@ fn objc(spec: &Spec, files: &mut Files) {
     files.vm32(META_RO, 1);
     if spec.shared_names {
         shared_names(files);
+    }
+    if spec.direct_types {
+        files.vm32(METHOD_LIST, 0x8000_0000 | 0x4000_0000 | 0x2000_0000 | 12);
+        let distance = (SHARED_METHOD_TYPES - do_thing) as u32;
+        files.vm(METHOD_LIST + 12, &distance.to_le_bytes());
     }
 }
 

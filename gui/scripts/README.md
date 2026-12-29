@@ -27,7 +27,7 @@ The runner builds two ARM64 versions of [the test program](../tests/fixtures/liv
 for each of PE and ELF. It uses the [C++ hierarchy](../../tests/fixtures/classes/README.md)
 to check class details and virtual methods. None of these samples run.
 Each format gets its own store, session registry and import directory.
-The runner sets the test environment and runs 14 live checks per format.
+The runner sets the test environment and runs 16 live checks per format.
 Missing fixtures or an unavailable engine fail the run.
 
 The inspection test prints each document's actual status. Set

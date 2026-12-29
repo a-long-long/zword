@@ -977,9 +977,14 @@ impl McpClient {
         parse_tool_result(&result)
     }
 
+    /// The `tools/list` reply: every tool with its schema.
+    pub(crate) fn tools(&self) -> Result<Value, CallError> {
+        self.request("tools/list", json!({}), Duration::from_secs(30))
+    }
+
     /// Names of the tools the server offers.
     pub fn list_tools(&self) -> Result<Vec<String>, CallError> {
-        let result = self.request("tools/list", json!({}), Duration::from_secs(30))?;
+        let result = self.tools()?;
         let tools = result["tools"]
             .as_array()
             .ok_or_else(|| CallError::Protocol("tools/list reply has no tools".into()))?;
@@ -1333,7 +1338,7 @@ mod tests {
         }
         assert!(parse_server_info(&init("another-server", "1.0.0")).is_err());
         for version in [
-            "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.10", "0.10.0", "1.0.0",
+            "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.2.10", "0.10.0", "1.0.0",
         ] {
             assert!(parse_server_info(&init("zword-mcp", version)).is_ok());
         }

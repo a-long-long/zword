@@ -11,7 +11,7 @@ const TEXT: u64 = BASE + 0x1000;
 /// A PE32+ x64 image with one executable section `.text` at RVA 0x1000
 /// (file offset 0x200, 0x200 bytes), its entry at the start of `.text`,
 /// holding these code bytes; the rest of the section is INT3.
-fn pe_with_code(code: &[(u64, &[u8])]) -> Vec<u8> {
+pub(crate) fn pe_with_code(code: &[(u64, &[u8])]) -> Vec<u8> {
     let mut file = vec![0_u8; 0x400];
     file[0..2].copy_from_slice(b"MZ");
     file[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());

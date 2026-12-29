@@ -2,14 +2,20 @@
 //!
 //! Releases up to 0.2.4 read at most 8,192 slots and 32,768 table entries
 //! and refused the whole index of an image with more, so not one of its
-//! imports had a name (PR #65). Such an image is now read by a second
-//! reader with bounds of its own ([`read_beyond_earlier_bounds`]).
+//! imports had a name (PR #65). Such an image is read by a second reader
+//! with bounds of its own ([`read_beyond_earlier_bounds`]).
 //!
-//! An image within the earlier bounds keeps the earlier answer to the byte,
-//! a refusal of a damaged table included: its graphs, text and stored identities depend on it.
-//! What changes is limited to the images [`exceeds_earlier_bounds`] names,
-//! and every store of results asks that function which rule a result was
-//! made under (`store::large_pe_imports`).
+//! Releases up to 0.2.6 used that second reader for large tables only. In a
+//! smaller table one entry that could not be read, such as a name longer
+//! than they took, still cost every import its name (issue #188). Since
+//! 0.2.7 the second reader answers for such a table as well ([`UnreadEntry`]).
+//!
+//! An image the first reader accepts keeps its answer to the byte, and so
+//! does one it refuses for the table itself: no end mark, no lookup table,
+//! two entries for one slot. For the others, every store of results that can
+//! outlive a release knows what the result was made under:
+//! `store::large_pe_imports` for the large tables and
+//! `pe_metadata::refused_by_earlier_readers` for the small ones.
 
 use super::*;
 use std::collections::HashSet;
@@ -306,13 +312,32 @@ pub(super) fn read(
     {
         return Ok(None);
     }
-    let index = match read_within_earlier_bounds(&mut pe) {
-        Ok(index) => index,
-        Err(_) if counts_exceed_earlier_bounds(&mut pe)? => read_beyond_earlier_bounds(&mut pe)?,
-        Err(error) => return Err(error),
-    };
+    let index = read_tables(&mut pe)?;
     Ok((!index.rows.is_empty() || index.incomplete.is_some()).then_some(index))
 }
+
+pub(super) fn read_tables(pe: &mut Pe) -> Result<PeImportIndex> {
+    match read_within_earlier_bounds(pe) {
+        Ok(index) => Ok(index),
+        Err(error) if error.is::<UnreadEntry>() || counts_exceed_earlier_bounds(pe)? => {
+            read_beyond_earlier_bounds(pe)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Why the earlier reader refuses tables that are whole but for entries
+/// without a readable name or ordinal.
+#[derive(Debug)]
+struct UnreadEntry;
+
+impl std::fmt::Display for UnreadEntry {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("an entry of the PE import tables has no readable name or ordinal")
+    }
+}
+
+impl std::error::Error for UnreadEntry {}
 
 /// Whether the import tables of this image have more entries than the
 /// earlier reader took, so that [`read_beyond_earlier_bounds`] reads them
@@ -323,6 +348,14 @@ pub(crate) fn exceeds_earlier_bounds(file: ImageInput) -> bool {
         return false;
     };
     counts_exceed_earlier_bounds(&mut pe).unwrap_or(false)
+}
+
+/// Whether the import tables are of the size the earlier reader took and it
+/// refused them for single entries. `pe.max_name` is the bound of the names.
+pub(super) fn refused_within_earlier_bounds(pe: &mut Pe) -> bool {
+    (pe.directories[1].present() || pe.directories[13].present())
+        && read_within_earlier_bounds(pe).is_err_and(|error| error.is::<UnreadEntry>())
+        && !counts_exceed_earlier_bounds(pe).unwrap_or(false)
 }
 
 /// Count descriptors and thunks as the earlier reader did, without a look at
@@ -401,7 +434,7 @@ fn read_within_earlier_bounds(pe: &mut Pe) -> Result<PeImportIndex> {
     let mut ordinary = PeImportPage::new(0, EARLIER_MAX_SLOTS);
     scan_ordinary_import_rows(pe, &mut ordinary, EARLIER_MAX_WORK, true)
         .context("reading PE ordinary import index")?;
-    require_complete(&ordinary, "ordinary")?;
+    let mut all_read = require_complete(&ordinary, "ordinary")?;
     for row in ordinary.records {
         claim(&mut claimed, pe, row.iat_rva)?;
         index.add_target(
@@ -420,7 +453,7 @@ fn read_within_earlier_bounds(pe: &mut Pe) -> Result<PeImportIndex> {
     let mut delay = PeDelayImportPage::new(0, EARLIER_MAX_SLOTS - index.rows.len());
     scan_delay_import_rows(pe, &mut delay, EARLIER_MAX_WORK)
         .context("reading PE delay import index")?;
-    require_complete(&delay, "delay")?;
+    all_read &= require_complete(&delay, "delay")?;
     for row in delay.records {
         claim(&mut claimed, pe, row.iat_rva)?;
         index.add_target(
@@ -435,6 +468,9 @@ fn read_within_earlier_bounds(pe: &mut Pe) -> Result<PeImportIndex> {
             ],
             PeImportTable::DelayLoad,
         );
+    }
+    if !all_read {
+        return Err(UnreadEntry.into());
     }
     Ok(index.finish())
 }
@@ -470,15 +506,18 @@ impl PeImportIndex {
     }
 }
 
-fn require_complete<T>(page: &PePage<T>, table: &str) -> Result<()> {
+/// Whether every entry of the table was read. A table that was not followed
+/// to its end is refused.
+fn require_complete<T>(page: &PePage<T>, table: &str) -> Result<bool> {
+    let all_read = page.diagnostic.as_deref() != Some(UNREAD_NAME);
     ensure!(
-        page.status == "complete" && page.next_offset.is_none(),
+        (page.status == "complete" || !all_read) && page.next_offset.is_none(),
         "incomplete PE {table} import index: {}",
         page.diagnostic
             .as_deref()
             .unwrap_or("import slot limit reached")
     );
-    Ok(())
+    Ok(all_read)
 }
 
 fn claim(claimed: &mut BTreeSet<u64>, pe: &Pe, rva: u32) -> Result<()> {
@@ -586,7 +625,8 @@ struct Reader {
     text: u64,
 }
 
-/// The import slots of an image larger than the earlier reader took.
+/// The import slots of an image larger than the earlier reader took, or with
+/// an entry it could not read.
 ///
 /// The work is bounded by the file, whose every descriptor and thunk takes
 /// at least a pointer's width of its own, and by fixed bounds on slots,
@@ -644,7 +684,7 @@ impl Reader {
         let read = readable(pe.string(rva, u64::MAX))?;
         let examined = match &read {
             Some(name) => name.text.len() as u64 + 1,
-            None => MAX_NAME as u64,
+            None => pe.max_name as u64,
         };
         if examined > self.text {
             self.gaps.stopped = Some("the names are longer than are read");

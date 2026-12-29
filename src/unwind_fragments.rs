@@ -174,6 +174,17 @@ pub(crate) struct FdeDescription {
     /// address, `Err` with why the pointer could not be decoded. `None`
     /// when the FDE names none.
     pub lsda: Option<Result<u64, &'static str>>,
+    /// The personality routine its CIE names.
+    pub personality: Option<PersonalityPointer>,
+}
+
+/// Where a CIE names its personality routine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PersonalityPointer {
+    /// Its `DW_EH_PE` encoding.
+    pub encoding: u8,
+    /// The address of the encoded pointer.
+    pub field: u64,
 }
 
 pub(crate) const UNSUPPORTED_LSDA_POINTER: &str =
@@ -213,7 +224,18 @@ pub(crate) fn describe_table(
     layout: Layout,
     read: impl Fn(u64, usize) -> Option<Vec<u8>>,
 ) -> Option<FdeDescription> {
-    describe_as(&mut CieCache::default(), start, fde, false, layout, read)
+    describe_table_with(&mut CieCache::default(), start, fde, layout, read)
+}
+
+/// [`describe_table`], with the CIEs read so far.
+pub(crate) fn describe_table_with(
+    cies: &mut CieCache,
+    start: u64,
+    fde: u64,
+    layout: Layout,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<FdeDescription> {
+    describe_as(cies, start, fde, false, layout, read)
 }
 
 /// The largest section [`frame_rows`] reads.
@@ -359,6 +381,13 @@ fn describe_as(
         lsda: entry
             .lsda
             .then(|| entry.lsda_address.ok_or(UNSUPPORTED_LSDA_POINTER)),
+        personality: match cie.personality {
+            Some((encoding, at)) => Some(PersonalityPointer {
+                encoding,
+                field: cie_address.checked_add(at as u64)?,
+            }),
+            None => None,
+        },
     })
 }
 
@@ -402,6 +431,9 @@ struct Cie {
     pointer_encoding: u8,
     /// The `L` augmentation's LSDA pointer encoding, when present.
     lsda_encoding: Option<u8>,
+    /// The encoding of the `P` augmentation's personality pointer, and where
+    /// the pointer is in the CIE.
+    personality: Option<(u8, usize)>,
     /// Whether the augmentation starts with `z` (an augmentation data
     /// length precedes the FDE's instructions).
     has_length: bool,
@@ -512,6 +544,7 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool, layout: Layout) -> Option<Cie>
     }
     let mut pointer_encoding = 0;
     let mut lsda_encoding = None;
+    let mut personality = None;
     let has_length = augmentation.first() == Some(&b'z');
     if has_length {
         let data_end = cursor.uleb_span()?;
@@ -521,6 +554,7 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool, layout: Layout) -> Option<Cie>
                 b'L' => lsda_encoding = Some(cursor.u8()?),
                 b'P' => {
                     let encoding = cursor.u8()?;
+                    personality = Some((encoding, cursor.at));
                     cursor.skip(pointer_size(encoding, layout)?)?;
                 }
                 b'S' => {}
@@ -545,6 +579,7 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool, layout: Layout) -> Option<Cie>
     Some(Cie {
         pointer_encoding,
         lsda_encoding,
+        personality,
         has_length,
         standard_entry,
         known_entry,
@@ -1797,10 +1832,17 @@ mod tests {
         // the augmentation length: 17 bytes into the FDE.
         assert_eq!(row.lsda, Some(Ok(0x1200 + 17 + 0x1234)));
         assert_eq!((row.begin, row.end, row.fde), (0x5000, 0x5040, 0x1200));
+        // Length, id, version, "zPLR", the two factors, the return column, the
+        // augmentation length and the encoding stand before the pointer.
+        let personality = PersonalityPointer {
+            encoding: 0x9b,
+            field: 0x1080 + 4 + 4 + 1 + 5 + 3 + 1 + 1,
+        };
+        assert_eq!(row.personality, Some(personality));
         assert_eq!(row.mid_frame, None);
         let part = describe(0x4000, 0x1100, read).unwrap();
         assert_eq!(part.mid_frame.as_deref(), Some("DW_CFA_def_cfa rbp+16"));
-        assert_eq!(part.lsda, None);
+        assert_eq!((part.lsda, part.personality), (None, None));
         // A row whose FDE starts elsewhere is not described.
         assert_eq!(describe(0x4001, 0x1100, read), None);
     }

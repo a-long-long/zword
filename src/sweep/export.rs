@@ -572,15 +572,17 @@ struct ExportEvidence {
     packs: Vec<ExportPackDigest>,
 }
 
+/// Such a function can be the one a row of the export stands for, so the rows
+/// are read from the store, which chooses between the two.
+const LOOSE_ARTIFACTS: &str =
+    "the store holds functions of this file that were analyzed one by one";
+
 impl ExportEvidence {
     fn verify(&self, rows: usize) -> Result<()> {
         self.plan.verify(&self.root, &self.sweep_directory)?;
         let (results, index) = self.result_index(rows)?;
         index.verify_export_batches(&results, &self.results)?;
-        ensure!(
-            path_absent(&self.function_directory),
-            "fresh export has loose artifacts"
-        );
+        ensure!(path_absent(&self.function_directory), LOOSE_ARTIFACTS);
         ExportPackDigest::verify_set(&self.packs, &self.pack_directory)
     }
 
@@ -749,10 +751,7 @@ impl StagedPseudocodeExport {
         pack_directory: PathBuf,
         function_directory: PathBuf,
     ) -> Result<Self> {
-        ensure!(
-            path_absent(&function_directory),
-            "fresh export requires no loose artifacts"
-        );
+        ensure!(path_absent(&function_directory), LOOSE_ARTIFACTS);
         Ok(Self {
             sink: match target {
                 ExportTarget::File(output) => ExportSink::File(ExportFile::open(output)?),
@@ -996,11 +995,26 @@ impl StagedPseudocodeExport {
     /// Authenticate the sealed plan and the durable files that supply this
     /// archive. A failed check requests the ordinary checked export.
     pub fn publish(self) -> Result<Option<usize>> {
+        Ok(self.publish_or_say()?.ok())
+    }
+
+    /// [`Self::publish`]: the rows written, or which check failed.
+    pub fn publish_or_say(self) -> Result<std::result::Result<usize, String>> {
         let ExportSink::File(file) = self.sink else {
             anyhow::bail!("native export requires a private file");
         };
-        let published = file.publish(|| self.evidence.verify(self.next_index).is_ok())?;
-        Ok(published.then_some(self.next_index))
+        let mut failed = String::new();
+        let published = file.publish(|| {
+            let checked = self.evidence.verify(self.next_index);
+            checked
+                .map_err(|error| failed = format!("{error:#}"))
+                .is_ok()
+        })?;
+        Ok(if published {
+            Ok(self.next_index)
+        } else {
+            Err(failed)
+        })
     }
 
     /// Collect the same pinned filename and plan evidence used by the file

@@ -43,8 +43,9 @@ use super::{
 };
 use crate::{
     image::{
-        BoundedObjectRead, Image, ImageInput, MAX_PE_LOADER_WRITES, Segment, mapped_file_offset,
-        pe_loader_write_ranges, ranges_overlap, verify_pe_x64_owner_layout,
+        BoundedObjectRead, Image, ImageInput, MAX_ANY_SIZE_LOADER_WRITES, MAX_PE_LOADER_WRITES,
+        Segment, mapped_file_offset, pe_loader_write_ranges, ranges_overlap,
+        verify_pe_x64_owner_layout,
     },
     pe_metadata::{PeExport, PeImportIndex, PeImportTable, PeString},
 };
@@ -58,11 +59,6 @@ const MAX_CHAIN: usize = 32;
 /// and so at most this many handlers; real images have tens. The owners of
 /// a handler past the limit say so and stay partial.
 const MAX_HANDLERS: usize = 64 * 1024;
-/// Loader writes (base relocations, import slots) the index of a directory
-/// of any size merges. A relocation entry is two bytes of a directory that
-/// is read in one piece of at most 8 MiB, so no readable directory has more
-/// than about 4.2 million; a write is 16 bytes until merged.
-const MAX_ANY_SIZE_LOADER_WRITES: usize = 8 << 20;
 /// The index of a directory of any size reads unwind records through file
 /// windows of this size, so its reads grow with the bytes of the image that
 /// hold unwind records and not with the number of rows.

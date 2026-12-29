@@ -21,7 +21,7 @@ The egui fallback faces come from epaint_default_fonts 0.38.0. Hack uses the cre
 Run from `gui` on Windows with the Windows GNU Rust toolchain, its rust-docs component, the GNU linker on PATH and the locked dependencies already in the Cargo cache. The output must be a new absolute directory under an existing owner-controlled directory.
 
 ```powershell
-$output = Join-Path $env:LOCALAPPDATA 'Zword-Windows-Preview-0.2.6'
+$output = Join-Path $env:LOCALAPPDATA 'Zword-Windows-Preview-0.2.7'
 cargo +stable-x86_64-pc-windows-gnu run -j 4 --release --locked --offline --example notices -- $output
 ```
 
@@ -29,7 +29,7 @@ The packaging example builds the GUI release binary offline and reads Cargo’s 
 
 ## Supplemental texts and scope
 
-Nineteen selected crate archives omit a root license document. The inventory marks these rows with the supplemental license identifier.
+Twenty selected crate archives omit a root license document. The inventory marks these rows with the supplemental license identifier.
 
 - AccessKit, egui, enum-map, gl_generator, khronos_api and profiling packages declare Apache-2.0 as an option or requirement. The generator includes the full Apache text from the project license. Other applicable terms, including the egui font licenses, remain in the package. The EGL and WGL registry notices are taken directly from the packaged Khronos XML headers.
 - clipboard-win 5.5.0 declares BSL-1.0. The Boost Software License text from error-code 3.4.0 matches the [clipboard-win license at its packaged commit](https://github.com/DoumanAsh/clipboard-win/blob/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE) after whitespace normalization.

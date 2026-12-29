@@ -28,10 +28,11 @@ pub(crate) const M68020_GCC_ARCHITECTURE: &str = "m68020_gcc";
 
 /// The calling convention a view's code is read under. A raw image does
 /// not say; the user does (`--abi`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Abi {
     /// No convention: a call may change every register and all memory, and
     /// a function may return in any register or in the condition codes.
+    #[default]
     None,
     /// The System V convention GCC follows: arguments on the stack in
     /// 4-byte slots above the return address, a result in D0 (a pointer

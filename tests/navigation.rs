@@ -659,17 +659,17 @@ fn unsupported_and_partial_states_are_explicit_from_the_cli() {
     assert_eq!(symbols["status"], "partial");
     assert_eq!(symbols["total"], 0);
 
-    // A universal file is unsupported for the one-call decompile, with the
-    // command to run, and nothing is analyzed.
+    // A universal file is analyzed through its default slice, and the answer
+    // says so.
     let fat = import(store, &fixtures::fat_macho());
     let quick = ok(store, &["decompile-at", &fat, "0x100000300"]);
-    assert_eq!(quick["status"], "unsupported");
-    assert!(
-        quick["message"]
-            .as_str()
-            .unwrap()
-            .contains("macho-slice-select")
-    );
+    let selection = &quick["image_selection"];
+    assert_eq!(selection["selected_by"], "default", "{quick}");
+    assert_eq!(selection["architecture"], "x86_64", "{quick}");
+    assert_eq!(quick["binary_id"], selection["binary_id"], "{quick}");
+    assert_ne!(quick["binary_id"], fat, "{quick}");
+    let lines = quick["decompilation"]["lines"].as_array().unwrap();
+    assert!(!lines.is_empty(), "{quick}");
 
     // The row bound of a string reference page names what to lower.
     let (success, error) = zword(

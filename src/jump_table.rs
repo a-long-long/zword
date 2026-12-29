@@ -1,3 +1,5 @@
+use std::cell::LazyCell;
+
 use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
 use serde::{Deserialize, Serialize};
 
@@ -203,7 +205,9 @@ pub(crate) fn infer_all(
     } else {
         PeSwitchProfile::Original
     };
-    let mut facts = None;
+    // The register facts of the whole function. Few blocks get as far as to
+    // ask for them.
+    let facts = LazyCell::new(|| general::Facts::compute(image, graph, prospero, pe_profile));
     // The whole-function maps of the bounds proof, built once for every
     // guard candidate of this graph (P2-M7).
     let mut bounds_maps = None;
@@ -214,7 +218,9 @@ pub(crate) fn infer_all(
             let [before @ .., compare, branch] = block.instructions.as_slice() else {
                 return None;
             };
-            if !prospero
+            let above = may_be_ja(branch);
+            if above
+                && !prospero
                 && let Some(dispatch) = infer_guarded(
                     image,
                     graph,
@@ -228,18 +234,20 @@ pub(crate) fn infer_all(
             {
                 return Some(dispatch);
             }
-            let facts = facts
-                .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
-            general::infer(
-                image,
-                graph,
-                facts,
-                block,
-                prospero,
-                pe_profile,
-                unoptimized,
-            )
-            .or_else(|| {
+            let general = if above {
+                general::infer(
+                    image,
+                    graph,
+                    &facts,
+                    block,
+                    prospero,
+                    pe_profile,
+                    unoptimized,
+                )
+            } else {
+                None
+            };
+            general.or_else(|| {
                 if pe_profile == PeSwitchProfile::Bounds {
                     bounds::infer(image, graph, block, &mut bounds_maps, pe_unwind)
                 } else {
@@ -249,12 +257,10 @@ pub(crate) fn infer_all(
         })
         .collect();
     if forms.masked && !prospero {
-        let facts = facts
-            .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
         let masked: Vec<Dispatch> = graph
             .blocks
             .iter()
-            .filter_map(|block| general::infer_masked(image, facts, block, pe_profile))
+            .filter_map(|block| general::infer_masked(image, &facts, block, pe_profile))
             .filter(|table| {
                 !found
                     .iter()
@@ -271,6 +277,9 @@ pub(crate) fn infer_all(
                 let [before @ .., compare, branch] = block.instructions.as_slice() else {
                     return None;
                 };
+                if !may_be_ja(branch) {
+                    return None;
+                }
                 shifted::infer(
                     image,
                     graph,
@@ -293,7 +302,7 @@ pub(crate) fn infer_all(
             };
             if jump.flow == "indirect_branch"
                 && !found.iter().any(|known| known.jump_address == jump.address)
-                && let Some(dispatch) = unguarded::infer(image, graph, block, &mut facts)
+                && let Some(dispatch) = unguarded::infer(image, graph, block, &facts)
             {
                 found.push(dispatch);
             }
@@ -313,15 +322,25 @@ fn may_have_dispatch(graph: &FunctionGraph) -> bool {
         .blocks
         .iter()
         .filter_map(|block| block.instructions.last())
-        .any(|record| {
-            let bytes = record.bytes.as_slice();
-            if !(1..=15).contains(&bytes.len()) || bytes.len() != record.size as usize {
-                return true;
-            }
-            bytes
-                .windows(2)
-                .any(|pair| pair[0] == 0xff && pair[1] & 0x38 == 0x20)
-        })
+        .any(may_be_dispatch_jump)
+}
+
+/// Whether a record can be JMP r/m64, by its bytes alone.
+fn may_be_dispatch_jump(record: &InstructionRecord) -> bool {
+    let bytes = record.bytes.as_slice();
+    if !(1..=15).contains(&bytes.len()) || bytes.len() != record.size as usize {
+        return true;
+    }
+    bytes
+        .windows(2)
+        .any(|pair| pair[0] == 0xff && pair[1] & 0x38 == 0x20)
+}
+
+/// Whether a record can be JA (77 or 0F 87), which guards every form but those
+/// of `bounds`: a look at the bytes, before a reader decodes it.
+fn may_be_ja(record: &InstructionRecord) -> bool {
+    let bytes = record.bytes.as_slice();
+    bytes.contains(&0x77) || bytes.contains(&0x87)
 }
 
 /// The dispatch forms that only some analysis profiles read, besides the

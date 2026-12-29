@@ -1,7 +1,8 @@
 // theme-lint: 0
 //! File > Import from IDA/Ghidra…, Import Annotations…, Load Debug Info
-//! (PDB/DWARF)…, Export Annotations…, Export for IDA/Ghidra and Analysis >
-//! Apply Library Signatures.
+//! (PDB/DWARF)…, Export Annotations…, Export for IDA/Ghidra, Save
+//! Pseudocode…, Save All Pseudocode… and Analysis > Apply Library
+//! Signatures.
 //!
 //! Each command asks for a file (library signatures need none), then runs
 //! on the active tab's engine on its own thread ([`crate::worker::interop`]):
@@ -12,6 +13,10 @@
 //! refused or failed write keeps a dialog open with its reason in plain
 //! words, and the engine's override ("Import Anyway", "Load Anyway") when it
 //! offers one.
+//!
+//! A save of pseudocode ([`crate::worker::save`]) shows its progress in the
+//! status bar and stops with File > Cancel Saving, or with its tab: it only
+//! reads from the engine, so nothing is lost but the file.
 //!
 //! One run is in flight at a time per window (the menu items wait). The
 //! state lives in the egui context, as the flash notice does.
@@ -25,15 +30,18 @@ use crate::model::ServerState;
 use crate::remote::Remote;
 use crate::theme::{text, tokens, widgets};
 use crate::worker::interop::{self as jobs, WriteJob};
+use crate::worker::save::{self, SaveJob, What};
 use crate::worker::sync::{self, Pending, Poll, SavedNames};
 
 /// The notice dialog's width.
 const NOTICE_WIDTH: f32 = 26.0 * tokens::ROW;
+/// How often the status bar follows a save.
+const SAVE_REPAINT: Duration = Duration::from_millis(150);
 
 /// A run's answer.
 enum Answer {
     Write(Report),
-    /// The line for the flash and the Log.
+    /// The line for the flash and the Log of an export or a save.
     Export(String),
 }
 
@@ -46,6 +54,7 @@ enum Job {
         export: Export,
         destination: PathBuf,
     },
+    Save(SaveJob),
 }
 
 impl Job {
@@ -54,6 +63,7 @@ impl Job {
         match self {
             Job::Write(job) => job.file.as_deref().map(jobs::file_name),
             Job::Export { destination, .. } => Some(jobs::file_name(destination)),
+            Job::Save(job) => Some(jobs::file_name(&job.destination)),
         }
     }
 
@@ -71,6 +81,11 @@ impl Job {
                 ..
             } => "Export Annotations",
             Job::Export { .. } => "Export for IDA/Ghidra",
+            Job::Save(SaveJob {
+                what: What::All { .. },
+                ..
+            }) => "Save All Pseudocode",
+            Job::Save(_) => "Save Pseudocode",
         }
     }
 
@@ -84,6 +99,7 @@ impl Job {
                 Write::Signatures => "Applying library signatures…".to_owned(),
             },
             Job::Export { .. } => format!("Exporting to {subject}…"),
+            Job::Save(_) => format!("Saving {subject}…"),
         }
     }
 }
@@ -93,6 +109,8 @@ struct Running {
     tab: u64,
     started: Instant,
     job: Job,
+    /// How far a save is.
+    progress: save::Progress,
     remote: Remote<Answer>,
 }
 
@@ -151,6 +169,28 @@ pub(super) fn started_for(ctx: &egui::Context, uid: u64) -> Option<Instant> {
         .map(|running| running.started)
 }
 
+/// Whether the run in flight saves pseudocode.
+pub(super) fn saving(ctx: &egui::Context) -> bool {
+    shared(ctx)
+        .lock()
+        .unwrap()
+        .running
+        .as_ref()
+        .is_some_and(|running| matches!(running.job, Job::Save(_)))
+}
+
+/// When the tab's run started, unless it only saves pseudocode: closing the
+/// tab just stops that one, as the engine holds nothing of it.
+pub(super) fn edits_for(ctx: &egui::Context, uid: u64) -> Option<Instant> {
+    shared(ctx)
+        .lock()
+        .unwrap()
+        .running
+        .as_ref()
+        .filter(|running| running.tab == uid && !matches!(running.job, Job::Save(_)))
+        .map(|running| running.started)
+}
+
 /// Forget an operation the user explicitly interrupted. A late response
 /// must not update the replacement tab, which keeps the same uid.
 pub(super) fn interrupt_for(ctx: &egui::Context, uid: u64) {
@@ -171,7 +211,7 @@ impl ZwordApp {
     /// start it.
     pub(super) fn run_interop(&mut self, ctx: &egui::Context, command: Command) {
         if busy(ctx) {
-            widgets::flash(ctx, "Wait for the import or export that is running");
+            widgets::flash(ctx, "Wait for the import, export or save that is running");
             return;
         }
         let Some(tab) = self.tabs.get(self.active) else {
@@ -234,6 +274,16 @@ impl ZwordApp {
                     destination,
                 })
             }
+            Command::SavePseudocode | Command::SaveAllPseudocode => {
+                match self.tabs[self.active].save_request(command == Command::SaveAllPseudocode) {
+                    Ok(request) => save_text(&request.file_name, folder.as_deref())
+                        .map(|destination| Job::Save(request.job(destination))),
+                    Err(message) => {
+                        self.save_refused(ctx, command, message);
+                        None
+                    }
+                }
+            }
             _ => None,
         };
         if let Some(job) = job {
@@ -250,6 +300,8 @@ impl ZwordApp {
         widgets::flash(ctx, running);
         let mut remote = Remote::default();
         let work = job.clone();
+        let progress = save::Progress::default();
+        let counted = progress.clone();
         remote.request(ctx, &tab.worker, move |worker, current| match work {
             Job::Write(job) => jobs::write(worker, &job, current).map(Answer::Write),
             Job::Export {
@@ -259,6 +311,7 @@ impl ZwordApp {
             } => {
                 jobs::export(worker, &binary_id, export, &destination, current).map(Answer::Export)
             }
+            Job::Save(job) => save::save(worker, &job, &counted, current).map(Answer::Export),
         });
         let shared = shared(ctx);
         let mut state = shared.lock().unwrap();
@@ -267,8 +320,77 @@ impl ZwordApp {
             tab: tab.uid,
             started: Instant::now(),
             job,
+            progress,
             remote,
         });
+    }
+
+    /// A save that cannot start says why in the dialog a failed one has.
+    fn save_refused(&mut self, ctx: &egui::Context, command: Command, message: &str) {
+        shared(ctx).lock().unwrap().notice = Some(Notice {
+            tab: self.tabs[self.active].uid,
+            title: if command == Command::SaveAllPseudocode {
+                "Save All Pseudocode"
+            } else {
+                "Save Pseudocode"
+            },
+            text: message.to_owned(),
+            detail: Vec::new(),
+            retry: None,
+        });
+    }
+
+    /// File > Cancel Saving.
+    pub(super) fn cancel_save(&mut self, ctx: &egui::Context) {
+        // An answer that is already here is a finished save.
+        self.poll_interop(ctx);
+        if !saving(ctx) {
+            return;
+        }
+        let shared = shared(ctx);
+        let mut state = shared.lock().unwrap();
+        let Some(mut running) = state.running.take() else {
+            return;
+        };
+        running.remote.cancel();
+        let line = format!(
+            "Stopped saving {}",
+            running.job.subject().unwrap_or_default()
+        );
+        if let Some(index) = self.tab_index(running.tab) {
+            let activity = &mut self.tabs[index].state.activity;
+            activity.task = None;
+            activity.log(line.clone());
+        }
+        widgets::flash(ctx, line);
+    }
+
+    /// Show how far a save is in its tab's status bar. A save whose tab was
+    /// closed is over.
+    fn follow_save(&mut self, ctx: &egui::Context, state: &mut Interop) {
+        let Some(running) = state
+            .running
+            .as_mut()
+            .filter(|running| matches!(running.job, Job::Save(_)))
+        else {
+            return;
+        };
+        let Some(index) = self.tab_index(running.tab) else {
+            running.remote.cancel();
+            state.running = None;
+            return;
+        };
+        let (done, total) = running.progress.get();
+        let task = running.job.running();
+        self.tabs[index].state.activity.task = Some(if total > 0 {
+            (
+                format!("{task} {}", text::progress(done, Some(total))),
+                Some(done as f32 / total as f32),
+            )
+        } else {
+            (task, None)
+        });
+        ctx.request_repaint_after(SAVE_REPAINT);
     }
 
     /// Once a frame: take a finished run's answer, apply names read again
@@ -284,6 +406,7 @@ impl ZwordApp {
             let running = state.running.take().expect("a run was in flight");
             self.finish_interop(ctx, &mut state, running, result);
         }
+        self.follow_save(ctx, &mut state);
         let mut names = std::mem::take(&mut state.names);
         names.retain(|read| match read.pending.poll() {
             Poll::Waiting => true,
@@ -314,6 +437,9 @@ impl ZwordApp {
         };
         let subject = running.job.subject();
         let tab = &mut self.tabs[index];
+        if matches!(running.job, Job::Save(_)) {
+            tab.state.activity.task = None;
+        }
         let report = match (result, &running.job) {
             (Ok(Answer::Export(line)), _) => {
                 tab.state.activity.log(line.clone());
@@ -325,9 +451,13 @@ impl ZwordApp {
             (Err(message), Job::Write(job)) => {
                 Report::failed(job.write, &text::error_text(&message).message)
             }
-            (Err(message), Job::Export { .. }) => {
+            (Err(message), Job::Export { .. } | Job::Save(_)) => {
+                let verb = match running.job {
+                    Job::Save(_) => "saved",
+                    _ => "exported",
+                };
                 let line = format!(
-                    "Nothing was exported to {}. {}",
+                    "Nothing was {verb} to {}. {}",
                     subject.unwrap_or_default(),
                     text::error_text(&message).message
                 );
@@ -491,7 +621,11 @@ fn ok_button(ui: &mut egui::Ui) -> bool {
 }
 
 /// Ask for a file to read. A QA run answers from `ZWORD_GUI_QA_PICKS`.
-fn pick_file(title: &str, filter: Option<(&str, &str)>, folder: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn pick_file(
+    title: &str,
+    filter: Option<(&str, &str)>,
+    folder: Option<&Path>,
+) -> Option<PathBuf> {
     #[cfg(feature = "qa")]
     if let Some(pick) = qa_picks::next() {
         return pick.map(|file| canonical(&file));
@@ -506,6 +640,22 @@ fn pick_file(title: &str, filter: Option<(&str, &str)>, folder: Option<&Path>) -
     // Resolve only the file explicitly selected by the user. Staging
     // still refuses links at open time, including swapped targets.
     dialog.pick_file().map(|file| canonical(&file))
+}
+
+/// Ask where to save pseudocode, `name` proposed.
+fn save_text(name: &str, folder: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(feature = "qa")]
+    if let Some(pick) = qa_picks::next() {
+        return pick;
+    }
+    let mut dialog = crate::file_dialog::new()
+        .set_title("Save Pseudocode")
+        .set_file_name(name)
+        .add_filter("C source", &["c"]);
+    if let Some(folder) = folder {
+        dialog = dialog.set_directory(folder);
+    }
+    dialog.save_file()
 }
 
 /// Ask where to write `export` of the binary named `stem`.
@@ -600,6 +750,7 @@ mod tests {
             tab: app.tabs[0].uid,
             started: Instant::now(),
             job,
+            progress: Default::default(),
             remote,
         }
     }
@@ -821,6 +972,89 @@ mod tests {
         app.tabs.clear();
         settle(&ctx, &mut app);
         assert!(shared(&ctx).lock().unwrap().notice.is_none());
+    }
+
+    fn save_job() -> Job {
+        Job::Save(SaveJob {
+            source: Default::default(),
+            what: What::All {
+                sweep: None,
+                of: "a".repeat(64),
+            },
+            names: Default::default(),
+            destination: PathBuf::from("/x/ls.c"),
+        })
+    }
+
+    /// A save that runs until its request is cancelled.
+    fn endless_save(ctx: &egui::Context, app: &ZwordApp) {
+        let mut run = running(app, save_job(), Err("unused".into()));
+        let mut remote = Remote::default();
+        remote.request(ctx, &app.tabs[0].worker, |_, current| {
+            while current() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err("Request superseded".into())
+        });
+        run.remote = remote;
+        shared(ctx).lock().unwrap().running = Some(run);
+    }
+
+    #[test]
+    fn a_running_save_shows_in_the_status_bar_until_it_is_cancelled() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_tab(&ctx);
+        endless_save(&ctx, &app);
+        app.poll_interop(&ctx);
+        let task = app.tabs[0].state.activity.task.clone().unwrap();
+        assert_eq!(task, ("Saving ls.c…".to_owned(), None));
+        assert!(app.menu_state().saving);
+        app.run_command(&ctx, Command::CancelSave);
+        assert!(!busy(&ctx));
+        assert!(!app.menu_state().saving);
+        assert!(app.tabs[0].state.activity.task.is_none());
+        assert_eq!(
+            widgets::flash_text(&ctx).as_deref(),
+            Some("Stopped saving ls.c")
+        );
+        // An import is not a save: the command leaves it alone.
+        let job = Job::Write(write_job(Write::Interop));
+        let run = running(&app, job, Err("Refused".into()));
+        shared(&ctx).lock().unwrap().running = Some(run);
+        assert!(!saving(&ctx));
+    }
+
+    #[test]
+    fn closing_the_tab_ends_its_save() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_tab(&ctx);
+        endless_save(&ctx, &app);
+        // It holds the engine (no release or restart meanwhile)…
+        assert!(busy_for(&ctx, app.tabs[0].uid));
+        // …but no edit is lost by closing.
+        app.close(0);
+        assert!(app.tabs.is_empty() && !app.confirming_close());
+        app.poll_interop(&ctx);
+        assert!(!busy(&ctx));
+    }
+
+    #[test]
+    fn a_failed_save_says_so_and_a_finished_one_is_logged() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_tab(&ctx);
+        let run = running(&app, save_job(), Err("The disk is full.".into()));
+        shared(&ctx).lock().unwrap().running = Some(run);
+        settle(&ctx, &mut app);
+        let notice = shared(&ctx).lock().unwrap().notice.take().unwrap();
+        assert_eq!(notice.title, "Save All Pseudocode");
+        assert_eq!(notice.text, "Nothing was saved to ls.c. The disk is full.");
+        assert!(app.tabs[0].state.activity.task.is_none());
+        let line = "Saved 3 functions to ls.c";
+        let run = running(&app, save_job(), Ok(Answer::Export(line.into())));
+        shared(&ctx).lock().unwrap().running = Some(run);
+        settle(&ctx, &mut app);
+        assert_eq!(widgets::flash_text(&ctx).as_deref(), Some(line));
+        assert!(app.tabs[0].state.activity.log.iter().any(|l| l == line));
     }
 
     #[cfg(feature = "qa")]

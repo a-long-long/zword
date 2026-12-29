@@ -535,6 +535,7 @@ fn standalone(kind: ArtifactKind, path: &Path) -> Result<bool> {
     Ok(match kind {
         ArtifactKind::Elf
         | ArtifactKind::Pe
+        | ArtifactKind::Mz
         | ArtifactKind::PsxExe
         | ArtifactKind::Gba
         | ArtifactKind::Xbe => true,

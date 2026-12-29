@@ -153,6 +153,11 @@ fn usual(a: CTy, b: CTy) -> CTy {
 }
 
 impl Printer<'_> {
+    /// Whether `id` prints in the unsigned type of all its bits.
+    pub(super) fn whole_register(&self, id: ValueId) -> bool {
+        self.printed_type(id, false) == CTy::U(self.bits(id))
+    }
+
     /// Whether the profile prints the layer.
     pub(super) fn inferred(&self) -> bool {
         self.inferred_types
@@ -224,44 +229,7 @@ impl Printer<'_> {
             return CTy::Other;
         }
         if !operation && let Some(var) = self.tree.var(id) {
-            // A signed library type (named-types layer) is read as the
-            // signed number its bits stand for, as `int32_t` is.
-            if let Some(width) = self.types.and_then(|types| types.var_signed(var)) {
-                return CTy::I(width);
-            }
-            // The exact-casts layer: an unsigned library type of the
-            // value's width reads as that `uintN_t`.
-            if self.exact_casts
-                && self.types.and_then(|types| types.var_unsigned(var)) == Some(bits)
-            {
-                return promoted(bits);
-            }
-            if self.types.and_then(|types| types.var_type(var)).is_some() {
-                return CTy::Other;
-            }
-            // A call folded into its reader, or a value printed in place of
-            // the variable, is printed as its own expression.
-            let substituted = self.folded.iter().any(|&(folded, ..)| folded == var)
-                || self
-                    .substitute
-                    .is_some_and(|returned| returned.var() == var);
-            if substituted {
-                return promoted(bits);
-            }
-            return match self.decls.var(var) {
-                Some(Decl::Uint(width)) => promoted(width),
-                Some(Decl::Bool) => CTy::S(32),
-                Some(
-                    Decl::Pointer(_)
-                    | Decl::VoidPointer
-                    | Decl::StringSlot
-                    | Decl::Struct(_)
-                    | Decl::String,
-                ) => CTy::Other,
-                Some(Decl::Int32) => CTy::I(32),
-                Some(Decl::Int64) => CTy::I(64),
-                None => promoted(bits),
-            };
+            return self.variable_type(var, bits);
         }
         match value.op {
             Op::Const(_) => {
@@ -398,6 +366,97 @@ impl Printer<'_> {
                 }
             }
             _ => CTy::Other,
+        }
+    }
+
+    /// The C type a value of `bits` bits prints in as the variable `var`.
+    fn variable_type(&self, var: VarIx, bits: u16) -> CTy {
+        // A signed library type (named-types layer) is read as the
+        // signed number its bits stand for, as `int32_t` is.
+        if let Some(width) = self.types.and_then(|types| types.var_signed(var)) {
+            return CTy::I(width);
+        }
+        // The exact-casts layer: an unsigned library type of the
+        // value's width reads as that `uintN_t`.
+        if self.exact_casts && self.types.and_then(|types| types.var_unsigned(var)) == Some(bits) {
+            return promoted(bits);
+        }
+        if self.types.and_then(|types| types.var_type(var)).is_some() {
+            return CTy::Other;
+        }
+        // A call folded into its reader, or a value printed in place of
+        // the variable, is printed as its own expression.
+        let substituted = self.folded.iter().any(|&(folded, ..)| folded == var)
+            || self
+                .substitute
+                .is_some_and(|returned| returned.var() == var);
+        if substituted {
+            return promoted(bits);
+        }
+        match self.decls.var(var) {
+            Some(Decl::Uint(width)) => promoted(width),
+            Some(Decl::Bool) => CTy::S(32),
+            Some(
+                Decl::Pointer(_)
+                | Decl::VoidPointer
+                | Decl::StringSlot
+                | Decl::Struct(_)
+                | Decl::String,
+            ) => CTy::Other,
+            Some(Decl::Int32) => CTy::I(32),
+            Some(Decl::Int64) => CTy::I(64),
+            None => promoted(bits),
+        }
+    }
+
+    /// Which arm of `v = c ? a : b;` needs a cast to the 64-bit type of `v`,
+    /// where the two statements `v = a;` and `v = b;` need none. C first
+    /// converts both arms to one type: a signed arm of up to 32 bits beside a
+    /// `uint32_t` becomes a `uint32_t`, and a negative value a large positive
+    /// one. Cast is the unsigned arm; the signed one is then extended as its
+    /// own assignment extends it.
+    pub(super) fn unlike_arms(&self, var: VarIx, yes: &Stmt, no: &Stmt) -> (bool, bool) {
+        if !self.outputs_027 || self.var_dest(var) != Dest::Unsigned(64) {
+            return (false, false);
+        }
+        let types = (self.set_type(yes, 64), self.set_type(no, 64));
+        let cut = |unsigned: CTy, signed: CTy| {
+            unsigned == CTy::U(32) && matches!(signed, CTy::I(width) if width <= 32)
+        };
+        (cut(types.0, types.1), cut(types.1, types.0))
+    }
+
+    /// The C type of what `statement` gives the variable of `m` bits it sets,
+    /// as it prints it.
+    fn set_type(&self, statement: &Stmt, m: u16) -> CTy {
+        match *statement {
+            Stmt::Assign { value, .. } => match self.held_swap(value) {
+                Some(inner) => self.given_type(inner, m, false),
+                None => self.given_type(value, m, true),
+            },
+            Stmt::Copy { source, .. } => self.given_type(source, m, false),
+            Stmt::Move { src, .. } => self.variable_type(src, self.tree.vars[src as usize].bits),
+            _ => CTy::Other,
+        }
+    }
+
+    /// The C type of `id` (`top`: of its own operation) given to an unsigned
+    /// destination of `m` bits (`Printer::give`): an extended signed value is
+    /// given in its narrower signed type.
+    fn given_type(&self, id: ValueId, m: u16, top: bool) -> CTy {
+        if top && self.word_pointer_load(id) {
+            return CTy::U(32);
+        }
+        if self.bits(id) < m {
+            return self.printed_type(id, top);
+        }
+        let extended = self.exact_casts.then(|| self.signed_source(id, m, top));
+        match extended.flatten() {
+            Some((_, from)) => CTy::I(from),
+            None => match self.given_idiom(id, m, top) {
+                Some((_, from)) => CTy::I(from),
+                None => self.low(id, m, top).1,
+            },
         }
     }
 
@@ -603,6 +662,9 @@ impl Printer<'_> {
                 if top {
                     self.operation(line, id, min);
                 } else {
+                    if m <= 32 {
+                        self.number_of(id);
+                    }
                     self.operand(line, id, min);
                 }
             }
@@ -668,6 +730,18 @@ impl Printer<'_> {
                 } else {
                     None
                 };
+                // Beside the constant of a difference the other operand alone
+                // gives the type.
+                let numbers = if negated.is_none() {
+                    self.converted_sides(id, a, b, |printer, side| {
+                        matches!(printer.low(side, m, false).1, CTy::U(width) if width >= m)
+                    })
+                } else {
+                    (false, false)
+                };
+                if numbers.0 {
+                    self.number_of(a);
+                }
                 self.print_low(line, a, m, left, false);
                 line.text.push(' ');
                 let shift = matches!(op, BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft);
@@ -700,6 +774,9 @@ impl Printer<'_> {
                         constant.basis,
                     );
                 } else {
+                    if numbers.1 {
+                        self.number_of(b);
+                    }
                     self.print_low(line, b, m, right, false);
                 }
                 if parens {
@@ -875,16 +952,9 @@ impl Printer<'_> {
         m: u16,
         top: bool,
     ) -> bool {
-        if !self.in_place(id, top) || self.readable_idiom(id) || self.bits(id) < m {
-            return false;
-        }
-        let Op::Ext { signed: true, v } = self.function.value(id).op else {
+        let Some((v, from)) = self.signed_source(id, m, top) else {
             return false;
         };
-        let from = self.bits(v);
-        if !is_standard(from) || from >= m {
-            return false;
-        }
         self.cite(line, id);
         if self.signed_already(v, from) {
             self.signed_operand(line, v, from);
@@ -893,6 +963,18 @@ impl Printer<'_> {
             self.operand(line, v, UNARY);
         }
         true
+    }
+
+    /// The value [`Self::sign_extended`] prints for `id`, with its width.
+    fn signed_source(&self, id: ValueId, m: u16, top: bool) -> Option<(ValueId, u16)> {
+        if !self.in_place(id, top) || self.readable_idiom(id) || self.bits(id) < m {
+            return None;
+        }
+        let Op::Ext { signed: true, v } = self.function.value(id).op else {
+            return None;
+        };
+        let from = self.bits(v);
+        (is_standard(from) && from < m).then_some((v, from))
     }
 
     /// The exact-casts layer: an access of `bits` through a variable or
@@ -1144,9 +1226,13 @@ impl Printer<'_> {
                 };
                 self.token(line, &text, TokenKind::Literal, shown.origin, shown.basis);
             }
-            Step::Bytes(index) => self.operand(line, index, TOP),
+            Step::Bytes(index) => {
+                self.number_of(index);
+                self.operand(line, index, TOP);
+            }
             Step::Index(index) => {
                 self.cite_scale(line, address, base);
+                self.number_of(index);
                 self.operand(line, index, TOP);
             }
         }
@@ -1216,6 +1302,7 @@ impl Printer<'_> {
                 self.token(line, "+", TokenKind::Operator, value.origin, value.basis);
                 line.text.push(' ');
                 self.cite_scale(line, id, base);
+                self.number_of(index);
                 self.operand(line, index, ADD + 1);
                 if parens {
                     line.text.push(')');
@@ -1231,6 +1318,7 @@ impl Printer<'_> {
                 line.text.push(' ');
                 self.token(line, "+", TokenKind::Operator, value.origin, value.basis);
                 line.text.push(' ');
+                self.number_of(index);
                 self.operand(line, index, MULTIPLY);
                 if parens {
                     line.text.push(')');
@@ -1547,7 +1635,10 @@ impl Printer<'_> {
                     line.text.push(')');
                 }
             }
-            None => self.operand(line, id, min),
+            None => {
+                self.number_of(id);
+                self.operand(line, id, min);
+            }
         }
     }
 

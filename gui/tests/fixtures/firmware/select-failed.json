@@ -1,0 +1,4 @@
+{
+ "message": "--arch m68k needs --base (the address of the file's first byte)",
+ "status": "failed"
+}

@@ -331,6 +331,38 @@ pub struct DecompilationPage {
     pub offset: usize,
     pub lines: Vec<SourceLine>,
     pub next_offset: Option<usize>,
+    /// Set when this build does not know the profile the artifact was made
+    /// under. The reply of every other artifact has no such field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_profile: Option<UnknownProfile>,
+}
+
+/// What a pinned reader says about an artifact of a semantic profile this
+/// build does not know, as a newer release makes them. A pin names its text by
+/// digest, so the text is served as it is stored; nothing else here vouches
+/// for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnknownProfile {
+    /// The id, in decimal.
+    pub semantic_profile: String,
+    /// The version of Zword that made the artifact.
+    pub made_by: String,
+    pub note: &'static str,
+}
+
+impl UnknownProfile {
+    fn of(manifest: &Manifest) -> Option<Self> {
+        // Manifests from before the profile table have no id, which reads as
+        // zero; their IR schema names the profile.
+        let id = manifest.semantic_profile;
+        (id != 0 && profile::profile(id).is_none()).then(|| Self {
+            semantic_profile: id.to_string(),
+            made_by: manifest.analyzer_version.clone(),
+            note: "This version of Zword does not know the semantic profile of this text. The \
+                   text is shown as it was stored. Decompile the function again for a result of \
+                   this version.",
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1908,6 +1940,7 @@ pub fn read_decompilation_page_with_tokens(
         offset,
         lines,
         next_offset: (end < manifest.line_count).then_some(end),
+        unknown_profile: UnknownProfile::of(&manifest),
     })
 }
 
@@ -3601,8 +3634,8 @@ mod callee_log {
         /// The same-answers layer's answers: the `true` answers of
         /// `CalleeSource::returns_void`, by address or slot (`VOID_ADDRESS`
         /// for a callee asked by address, `VOID_SLOT` by slot), with those of
-        /// `CalleeSource::declared_void` and `CalleeSource::no_result` as
-        /// further bits, then the
+        /// `CalleeSource::declared_void`, `CalleeSource::no_result` and, with
+        /// bit 88, `CalleeSource::runtime_void` as further bits, then the
         /// `CalleeSource::string_at` answers, by address, as a wide flag and
         /// the text, the `CalleeSource::data_name` answers, by address, the
         /// `CalleeSource::unread_result_handed_on` answers, by entry, as
@@ -3721,6 +3754,14 @@ mod callee_log {
         /// of `argument_reads`. Written after the used arguments, which are
         /// then written even when empty.
         reads_from: BTreeMap<u64, u32>,
+        /// `CalleeSource::keeps_registers` answers (bit 88), by function entry:
+        /// the registers that are kept. Written after the reads from a place on,
+        /// which are then written even when empty.
+        kept_registers: BTreeMap<u64, u32>,
+        /// `CalleeSource::list_reads` answers (bit 88), by function entry: the
+        /// argument registers read. Written after the kept registers, which are
+        /// then written even when empty.
+        list_reads: BTreeMap<u64, u32>,
     }
 
     /// Of a packed vector-read answer: the function was asked about by
@@ -3832,13 +3873,21 @@ mod callee_log {
     const LEAVES_NOTHING: u8 = 16;
     /// `Extension::void_returns`: `NoResult::Kept`.
     const KEEPS_ARGUMENT: u8 = 32;
+    /// `Extension::void_returns`: `CalleeSource::runtime_void`, asked by the
+    /// address of the callee.
+    const RUNTIME_ADDRESS: u8 = 64;
+    /// `Extension::void_returns`: `CalleeSource::runtime_void`, asked by the
+    /// slot of the callee.
+    const RUNTIME_SLOT: u8 = 128;
     /// All of them.
     const VOID_KINDS: u8 = VOID_ADDRESS
         | VOID_SLOT
         | DECLARED_ADDRESS
         | DECLARED_SLOT
         | LEAVES_NOTHING
-        | KEEPS_ARGUMENT;
+        | KEEPS_ARGUMENT
+        | RUNTIME_ADDRESS
+        | RUNTIME_SLOT;
 
     impl Extension {
         fn is_empty(&self) -> bool {
@@ -3890,6 +3939,8 @@ mod callee_log {
                 && self.guarded_reads.is_empty()
                 && self.used_reads.is_empty()
                 && self.reads_from.is_empty()
+                && self.kept_registers.is_empty()
+                && self.list_reads.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3912,7 +3963,9 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let from = !self.reads_from.is_empty();
+            let lists = !self.list_reads.is_empty();
+            let kept = !self.kept_registers.is_empty() || lists;
+            let from = !self.reads_from.is_empty() || kept;
             let used = !self.used_reads.is_empty() || from;
             let guarded = !self.guarded_reads.is_empty() || used;
             let most = !self.reads_at_most.is_empty() || guarded;
@@ -4209,6 +4262,12 @@ mod callee_log {
             }
             if from {
                 push_masks(out, entry, &self.reads_from);
+            }
+            if kept {
+                push_masks(out, entry, &self.kept_registers);
+            }
+            if lists {
+                push_masks(out, entry, &self.list_reads);
             }
         }
 
@@ -4860,8 +4919,37 @@ mod callee_log {
                         .context("callee answer has an invalid argument mask")
                 })?;
                 ensure!(
-                    !answers.is_empty() && answers.values().all(|&places| places != 0),
+                    (!answers.is_empty() || !input.0.is_empty())
+                        && answers.values().all(|&places| places != 0),
                     "callee answers have an invalid section of reads from a place on"
+                );
+                answers
+            };
+            let kept_registers = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    u32::try_from(input.varint()?)
+                        .context("callee answer has an invalid register mask")
+                })?;
+                ensure!(
+                    (!answers.is_empty() || !input.0.is_empty())
+                        && answers.values().all(|&registers| registers != 0),
+                    "callee answers have an invalid section of kept registers"
+                );
+                answers
+            };
+            let list_reads = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    u32::try_from(input.varint()?)
+                        .context("callee answer has an invalid argument mask")
+                })?;
+                ensure!(
+                    !answers.is_empty()
+                        && answers.values().all(|&read| read != 0 && read >> 8 == 0),
+                    "callee answers have an invalid section of arguments read"
                 );
                 answers
             };
@@ -4917,6 +5005,8 @@ mod callee_log {
                 guarded_reads,
                 used_reads,
                 reads_from,
+                kept_registers,
+                list_reads,
             };
             ensure!(
                 !extension.is_empty(),
@@ -5445,6 +5535,19 @@ mod callee_log {
                 "whole argument reads require a profile with bit 60"
             );
             ensure!(
+                log.extension.kept_registers.is_empty()
+                    || crate::decompile::profile::profile(profile)
+                        .is_some_and(|p| p.has_outputs_027()),
+                "answers for kept registers require a profile with bit 88"
+            );
+            ensure!(
+                log.extension.list_reads.is_empty()
+                    || (architecture == "aarch64"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_outputs_027())),
+                "answers for the arguments read require an AArch64 profile with bit 88"
+            );
+            ensure!(
                 log.extension.result_addresses.is_empty()
                     || (crate::aarch64::is_aarch64(architecture)
                         && crate::decompile::profile::profile(profile)
@@ -5477,6 +5580,13 @@ mod callee_log {
                         .is_some_and(|p| p.has_outputs_025_later()),
                 "float result answers require a profile with bit 60"
             );
+            let runtime = RUNTIME_ADDRESS | RUNTIME_SLOT;
+            ensure!(
+                (log.extension.void_returns.values()).all(|&kinds| kinds & runtime == 0)
+                    || crate::decompile::profile::profile(profile)
+                        .is_some_and(|p| p.has_outputs_027()),
+                "answers for the functions of a runtime require a profile with bit 88"
+            );
             Ok(log)
         }
 
@@ -5497,6 +5607,8 @@ mod callee_log {
                 guarded_reads,
                 used_reads,
                 reads_from,
+                kept_registers,
+                list_reads,
                 ..
             } = &self.extension;
             let fixed = fixed.addresses.len() + fixed.slots.len() + fixed.imports.len();
@@ -5509,7 +5621,9 @@ mod callee_log {
                 + reads_at_most.len()
                 + guarded_reads.len()
                 + used_reads.len()
-                + reads_from.len();
+                + reads_from.len()
+                + kept_registers.len()
+                + list_reads.len();
             (itanium_names.len(), fixed + later)
         }
 
@@ -5782,6 +5896,10 @@ mod callee_log {
             })
         }
 
+        fn list_reads(&self, address: u64, _: CallConvention, _: u32) -> Option<u32> {
+            self.extension.list_reads.get(&address).copied()
+        }
+
         fn call_pointers(&self, address: u64) -> u16 {
             self.extension
                 .call_pointers
@@ -5979,7 +6097,22 @@ mod callee_log {
                 .is_some_and(|&kinds| kinds & bit != 0)
         }
 
-        fn no_result(&self, address: u64) -> Option<NoResult> {
+        fn keeps_registers(&self, address: u64, asked: u32) -> u32 {
+            let kept = self.extension.kept_registers.get(&address);
+            kept.map_or(0, |kept| kept & asked)
+        }
+
+        fn runtime_void(&self, callee: &Callee<'_>) -> bool {
+            let (key, bit) = match *callee {
+                Callee::Address(address) => (address, RUNTIME_ADDRESS),
+                Callee::Slot(slot) => (slot, RUNTIME_SLOT),
+                Callee::Import { .. } => return false,
+            };
+            let kinds = self.extension.void_returns.get(&key);
+            kinds.is_some_and(|&kinds| kinds & bit != 0)
+        }
+
+        fn no_result(&self, address: u64, _runtime: bool) -> Option<NoResult> {
             let kinds = *self.extension.void_returns.get(&address)?;
             if kinds & LEAVES_NOTHING != 0 {
                 Some(NoResult::Leftover)
@@ -6507,6 +6640,16 @@ mod callee_log {
             answer
         }
 
+        fn list_reads(&self, address: u64, convention: CallConvention, wanted: u32) -> Option<u32> {
+            let read = self.inner.list_reads(address, convention, wanted)? & 0xff;
+            if read == 0 {
+                return None;
+            }
+            let known = &mut self.log.borrow_mut().extension.list_reads;
+            known.insert(address, read);
+            Some(read)
+        }
+
         fn call_pointers(&self, address: u64) -> u16 {
             let mask = self.inner.call_pointers(address);
             if mask != 0 {
@@ -6967,15 +7110,49 @@ mod callee_log {
             answer
         }
 
+        fn keeps_registers(&self, address: u64, asked: u32) -> u32 {
+            let answer = self.inner.keeps_registers(address, asked);
+            if answer != 0 {
+                let known = &mut self.log.borrow_mut().extension.kept_registers;
+                *known.entry(address).or_default() |= answer;
+            }
+            answer
+        }
+
+        /// Asked under semantic bit 88 only.
+        fn runtime_void(&self, callee: &Callee<'_>) -> bool {
+            let (key, bit) = match *callee {
+                Callee::Address(address) => (address, RUNTIME_ADDRESS),
+                Callee::Slot(slot) => (slot, RUNTIME_SLOT),
+                Callee::Import { .. } => return false,
+            };
+            let answer = self.inner.runtime_void(callee);
+            if answer {
+                let known = &mut self.log.borrow_mut().extension.void_returns;
+                *known.entry(key).or_default() |= bit;
+            }
+            answer
+        }
+
         /// As `declared_void`.
-        fn no_result(&self, address: u64) -> Option<NoResult> {
-            let answer = self.inner.no_result(address)?;
+        fn no_result(&self, address: u64, runtime: bool) -> Option<NoResult> {
+            let answer = self.inner.no_result(address, runtime)?;
             let known = &mut self.log.borrow_mut().extension.void_returns;
             *known.entry(address).or_default() |= match answer {
                 NoResult::Leftover => LEAVES_NOTHING,
                 NoResult::Kept => KEEPS_ARGUMENT,
             };
             Some(answer)
+        }
+
+        /// As `declared_void`. What else the function leaves is not told.
+        fn keeps_result(&self, address: u64, runtime: bool) -> bool {
+            let answer = self.inner.keeps_result(address, runtime);
+            if answer {
+                let known = &mut self.log.borrow_mut().extension.void_returns;
+                *known.entry(address).or_default() |= KEEPS_ARGUMENT;
+            }
+            answer
         }
 
         /// Under the same-answers layer only: the string a call argument
@@ -7317,6 +7494,7 @@ mod callee_log {
                 profile::SSA_PROVENANCE_PROFILE_OFFSET
                     | profile::OUTPUTS_025_PROFILE_OFFSET
                     | profile::OUTPUTS_026_PROFILE_OFFSET
+                    | profile::OUTPUTS_027_PROFILE_OFFSET
             );
             let previous = Recording::for_graph(&image, old, &graph);
             ask(&previous);
@@ -7743,6 +7921,160 @@ mod callee_log {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    mod extension_tests {
+        use super::*;
+        use crate::decompile::calls::{CallerStructs, x64};
+        use crate::decompile::protos::{Family, lookup_exact};
+
+        const ENTRY: u64 = 0x1000;
+
+        /// An answer in every section. The sections are named one by one, so
+        /// that a new one has to be put in here.
+        fn filled() -> Extension {
+            fn at<V>(value: V) -> BTreeMap<u64, V> {
+                BTreeMap::from([(0x1200, value)])
+            }
+            let text = |text: &str| at(text.to_owned());
+            let close = lookup_exact(Family::Windows, "CloseHandle");
+            let fixed = close.and_then(|row| x64::fixed(row, CallConvention::MicrosoftX64));
+            let fixed = fixed.expect("a fixed prototype");
+            let second = SecondRegister::from_code(4).expect("a second register");
+            Extension {
+                defined_names: text("defined"),
+                name_evidence: text("evidence"),
+                data_slot_names: text("slot"),
+                delay_thunks: at((0x1300, 0x1400)),
+                delay_targets: at((0x1300, "imported".to_owned())),
+                objc_arc_registers: at(ObjcArcRegister {
+                    index: 19,
+                    retain: true,
+                }),
+                guard_dispatch: at(1),
+                resource_notes: text("note"),
+                body_signatures: text(r#"{"name":"f","params":[null],"returns":"void"}"#),
+                unread_results: text(r#"{"calls":[4096]}"#),
+                pe32_thunks: at(Pe32ImportThunk {
+                    slot: 0x1300,
+                    library: "library".to_owned(),
+                    name: Some("name".to_owned()),
+                    ordinal: Some(7),
+                }),
+                msvc_x64_helpers: at(MsvcX64Helper::StackProbe),
+                second_results: text(r#"{"read":{"call":4096}}"#),
+                closed_argument_reads: at(0b11),
+                called_starts: at(3),
+                unwind_entries: text(r#"{"start":4096,"end":4112}"#),
+                unwind_owners: text(r#"{"start":4096,"end":4112,"record":8192}"#),
+                exported_entries: at(()),
+                stack_reads: at((0b11, 0b1)),
+                float_reads: at(0b11),
+                vector_saves: at(0b11),
+                void_returns: at(VOID_ADDRESS | VOID_SLOT),
+                strings: at(("text".to_owned(), true)),
+                data_names: text("data"),
+                handed_on: text(r#"{"calls":[4096]}"#),
+                vfp_arguments: true,
+                arm32_output_layout: true,
+                names_globals: true,
+                assumes_vfp: true,
+                arm32_tail_entries: at(1),
+                stack_widths: at(StackWidths {
+                    exact: true,
+                    ..StackWidths::default()
+                }),
+                stack_ends: at(1),
+                call_pointers: at(0b0101_0000_0111),
+                call_widths: at(0b1001),
+                string_slots: at(0b11),
+                elf_i386_entry: NonZeroU32::new(0x1200),
+                caller_structs: at(CallerStructs([Some((3, 1)), None, None, None, None, None])),
+                caller_widths: at(0b1001),
+                forwarded_pointers: at(CallerStructs([None, Some((4, 2)), None, None, None, None])),
+                itanium_names: BTreeMap::from([(
+                    (1, 0x1200),
+                    vec![("shown".to_owned(), "spelled".to_owned())],
+                )]),
+                fixed_prototypes: FixedPrototypes {
+                    addresses: at(fixed),
+                    slots: at(fixed),
+                    imports: BTreeMap::from([(("library".to_owned(), None, Some(7)), fixed)]),
+                },
+                result_addresses: at(Answer::from_code(1).expect("an answer for x8")),
+                side_registers: at(SideRegisters {
+                    read: 0b11,
+                    ..SideRegisters::default()
+                }),
+                second_registers: BTreeMap::from([((0x1200, ArmMode::Thumb), second)]),
+                float_results: BTreeMap::from([((0x1200, Shown::Float), FloatResult::OneOf(3))]),
+                vector_reads: at(0b11),
+                result_reads: at(ResultRead::from_code(0x1300, 2).expect("a result use")),
+                reads_at_most: at(0b11),
+                guarded_reads: at(0b11),
+                used_reads: at(0b11),
+                reads_from: at(0b1000),
+                kept_registers: at(0b101),
+                list_reads: at(0b11),
+            }
+        }
+
+        fn written_and_read(extension: &Extension) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            extension.encode(&mut bytes, ENTRY);
+            let mut input = Reader(&bytes);
+            let read = Extension::decode(&mut input, ENTRY, 4).expect("a record that can be read");
+            assert_eq!(&read, extension);
+            assert!(input.0.is_empty(), "{:?}", input.0);
+            bytes
+        }
+
+        /// A record with an answer in every section is read as it was written,
+        /// and so is one that ends before any of the later sections: with no
+        /// answers there, it is the start of the longer one.
+        #[test]
+        fn a_record_ends_with_the_last_section_that_has_an_answer() {
+            let without: [fn(&mut Extension); 13] = [
+                |answers| answers.list_reads.clear(),
+                |answers| answers.kept_registers.clear(),
+                |answers| answers.reads_from.clear(),
+                |answers| answers.used_reads.clear(),
+                |answers| answers.guarded_reads.clear(),
+                |answers| answers.reads_at_most.clear(),
+                |answers| answers.result_reads.clear(),
+                |answers| answers.vector_reads.clear(),
+                |answers| answers.float_results.clear(),
+                |answers| answers.second_registers.clear(),
+                |answers| answers.side_registers.clear(),
+                |answers| answers.result_addresses.clear(),
+                |answers| answers.fixed_prototypes = FixedPrototypes::default(),
+            ];
+            let mut answers = filled();
+            let mut longer = written_and_read(&answers);
+            // One address, one mask: a count, two bytes for the address, and
+            // the mask.
+            assert_eq!(longer[longer.len() - 4..], [1, 0x80, 0x08, 0b11]);
+            for (at, clear) in without.into_iter().enumerate() {
+                clear(&mut answers);
+                let bytes = written_and_read(&answers);
+                assert!(longer.len() > bytes.len(), "section {at} from the end");
+                assert!(longer.starts_with(&bytes), "section {at} from the end");
+                longer = bytes;
+            }
+        }
+
+        /// The last section alone: every one before it is written, with no
+        /// answers.
+        #[test]
+        fn the_last_section_can_be_the_only_one() {
+            let answers = Extension {
+                list_reads: filled().list_reads,
+                ..Extension::default()
+            };
+            let bytes = written_and_read(&answers);
+            assert!(bytes.ends_with(&[0, 1, 0x80, 0x08, 0b11]), "{bytes:?}");
+        }
+    }
 }
 
 pub(crate) use callee_log::{CalleeLog, Recording};
@@ -8028,6 +8360,109 @@ mod callee_log_tests {
             assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x1000).is_err());
             assert!(CalleeLog::decode(&[&bytes[..], &[0]].concat(), 0x1000).is_err());
         }
+        Ok(())
+    }
+
+    /// What functions read of their arguments (bit 88) stands behind the kept
+    /// registers, and is taken for ARM64 code alone; a damaged section is refused.
+    #[test]
+    fn arguments_read_are_the_last_records_of_a_log() -> Result<()> {
+        use crate::decompile::profile;
+        use crate::ir::CallConvention;
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn list_reads(&self, address: u64, _: CallConvention, _: u32) -> Option<u32> {
+                match address {
+                    0x1200 => Some(0b111),
+                    0x1300 => Some(0b1000_0001),
+                    0x1400 => Some(0),
+                    _ => None,
+                }
+            }
+        }
+        let section = [0, 2, 0x80, 0x08, 0b111, 0x80, 0x04, 0x81, 0x01];
+        let recording = Recording::new(&Answers);
+        let ask = |source: &dyn CalleeSource, address| {
+            source.list_reads(address, CallConvention::Aapcs64, 0xff)
+        };
+        for address in [0x1500, 0x1400, 0x1300, 0x1200] {
+            ask(&recording, address);
+        }
+        let bytes = recording.into_log().encode(0x1000)?;
+        assert!(bytes.ends_with(&section), "{bytes:x?}");
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay.encode(0x1000)?, bytes);
+        for address in [0x1200, 0x1300] {
+            assert_eq!(ask(&replay, address), ask(&Answers, address));
+        }
+        for address in [0x1400, 0x1500] {
+            assert_eq!(ask(&replay, address), None);
+        }
+        let start = bytes.len() - section.len();
+        for cut in 0..section.len() {
+            assert!(CalleeLog::decode(&bytes[..start + cut], 0x1000).is_err());
+        }
+        assert!(CalleeLog::decode(&[&bytes[..], &[0]].concat(), 0x1000).is_err());
+        // Nothing read, and more than the argument registers.
+        for masks in [&[0][..], &[0x81, 0x02]] {
+            let wrong = [&bytes[..=start], &[1, 0x80, 0x08], masks].concat();
+            assert!(CalleeLog::decode(&wrong, 0x1000).is_err(), "{masks:?}");
+        }
+        let read = |id, architecture| {
+            CalleeLog::decode_for_profile(&bytes, 0x1000, id, architecture, "elf")
+        };
+        assert!(read(profile::current().id, "aarch64").is_ok());
+        assert!(read(profile::current().id, "x86_64").is_err());
+        assert!(read(profile::before_outputs_027().id, "aarch64").is_err());
+        Ok(())
+    }
+
+    /// The registers that functions keep (bit 88) stand behind the reads from a
+    /// place on, one mask for each function; a damaged section is refused.
+    #[test]
+    fn kept_registers_are_the_last_records_of_a_log() -> Result<()> {
+        use crate::decompile::profile;
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn keeps_registers(&self, address: u64, asked: u32) -> u32 {
+                asked
+                    & match address {
+                        0x1200 => 0b101,
+                        0x1300 => 1 << 14,
+                        _ => 0,
+                    }
+            }
+        }
+        // The callees 0x200 above the entry and 0x100 above that, behind the
+        // empty section of the reads from a place on.
+        let section = [0, 2, 0x80, 0x08, 0b101, 0x80, 0x04, 0x80, 0x80, 0x01];
+        let recording = Recording::new(&Answers);
+        for (address, asked) in [(0x1300, 1 << 14), (0x1200, 1), (0x1200, 0b110), (0x1400, 1)] {
+            recording.keeps_registers(address, asked);
+        }
+        let bytes = recording.into_log().encode(0x1000)?;
+        assert!(bytes.ends_with(&section), "{bytes:x?}");
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay.encode(0x1000)?, bytes);
+        for address in [0x1200, 0x1300, 0x1400] {
+            for asked in [1, 0b111, u32::MAX] {
+                let expected = Answers.keeps_registers(address, asked);
+                assert_eq!(replay.keeps_registers(address, asked), expected);
+            }
+        }
+        let start = bytes.len() - section.len();
+        for cut in 0..section.len() {
+            assert!(CalleeLog::decode(&bytes[..start + cut], 0x1000).is_err());
+        }
+        assert!(CalleeLog::decode(&[&bytes[..=start], &[0]].concat(), 0x1000).is_err());
+        assert!(CalleeLog::decode(&[&bytes[..], &[0]].concat(), 0x1000).is_err());
+        // A function that keeps none.
+        let none = [&bytes[..=start], &[1, 0x80, 0x08, 0]].concat();
+        assert!(CalleeLog::decode(&none, 0x1000).is_err());
+        // A plan of 0.2.6 asked nothing of the kind.
+        let read = |id| CalleeLog::decode_for_profile(&bytes, 0x1000, id, "x86_64", "elf");
+        assert!(read(profile::current().id).is_ok());
+        assert!(read(profile::before_outputs_027().id).is_err());
         Ok(())
     }
 
@@ -9803,7 +10238,11 @@ mod callee_log_tests {
                 matches!(callee, Callee::Address(0x4100) | Callee::Slot(0x8000))
             }
 
-            fn no_result(&self, address: u64) -> Option<NoResult> {
+            fn runtime_void(&self, callee: &Callee<'_>) -> bool {
+                matches!(callee, Callee::Address(0x4500) | Callee::Slot(0x8100))
+            }
+
+            fn no_result(&self, address: u64, _runtime: bool) -> Option<NoResult> {
                 match address {
                     0x4100 | 0x4200 => Some(NoResult::Leftover),
                     0x4400 => Some(NoResult::Kept),
@@ -9815,7 +10254,7 @@ mod callee_log_tests {
         for profile in [profile::current(), profile::before_same_callee_answers()] {
             let recording = Recording::for_profile(&Tables, profile);
             assert!(!recording.declared_void(&Callee::Address(0x8000)));
-            assert_eq!(recording.no_result(0x4300), None);
+            assert_eq!(recording.no_result(0x4300, false), None);
             // A question with no for an answer leaves no record.
             assert_eq!(
                 recording.into_log(),
@@ -9824,32 +10263,47 @@ mod callee_log_tests {
         }
         let recording = Recording::for_profile(&Tables, profile::current());
         assert!(recording.declared_void(&named) && recording.declared_void(&by_slot));
-        assert_eq!(recording.no_result(0x4200), Some(NoResult::Leftover));
-        assert_eq!(recording.no_result(0x4400), Some(NoResult::Kept));
+        assert_eq!(recording.no_result(0x4200, false), Some(NoResult::Leftover));
+        assert_eq!(recording.no_result(0x4400, false), Some(NoResult::Kept));
         let log = recording.into_log();
         let bytes = log.encode(0)?;
         let replay = CalleeLog::decode(&bytes, 0)?;
         assert_eq!(replay, log);
         assert!(replay.declared_void(&named) && replay.declared_void(&by_slot));
-        assert_eq!(replay.no_result(0x4200), Some(NoResult::Leftover));
-        assert_eq!(replay.no_result(0x4400), Some(NoResult::Kept));
+        assert_eq!(replay.no_result(0x4200, false), Some(NoResult::Leftover));
+        assert_eq!(replay.no_result(0x4400, false), Some(NoResult::Kept));
         // Neither answers for the other, nor for `returns_void`.
-        assert_eq!(replay.no_result(0x4100), None);
+        assert_eq!(replay.no_result(0x4100, false), None);
         assert!(!replay.declared_void(&Callee::Address(0x4200)));
         assert!(!replay.declared_void(&Callee::Address(0x8000)));
         assert!(!replay.returns_void(&named) && !replay.returns_void(&by_slot));
         // The kind set, then no string, data name or handed-on result, and no
-        // VFP flag: a bit that no question has is refused.
+        // VFP flag: a row without a kind is refused.
         let recording = Recording::for_profile(&Tables, profile::current());
-        assert!(recording.no_result(0x4200).is_some());
+        assert!(recording.no_result(0x4200, false).is_some());
         let mut invalid = recording.into_log().encode(0)?;
         let at = invalid.len() - 5;
         assert_eq!(invalid[at], 16);
         // Nor has one callee both answers of one question.
-        for kinds in [64, 48] {
+        for kinds in [0, 48] {
             invalid[at] = kinds;
             assert!(CalleeLog::decode(&invalid, 0).is_err());
         }
+
+        // The functions of a runtime, which a plan of 0.2.6 did not ask for.
+        let (named, by_slot) = (Callee::Address(0x4500), Callee::Slot(0x8100));
+        let recording = Recording::for_profile(&Tables, profile::current());
+        assert!(recording.runtime_void(&named) && recording.runtime_void(&by_slot));
+        assert!(!recording.runtime_void(&Callee::Address(0x8100)));
+        let bytes = recording.into_log().encode(0)?;
+        let replay = CalleeLog::decode(&bytes, 0)?;
+        assert!(replay.runtime_void(&named) && replay.runtime_void(&by_slot));
+        assert!(!replay.runtime_void(&Callee::Slot(0x4500)));
+        assert!(!replay.declared_void(&named) && !replay.returns_void(&named));
+        assert_eq!(replay.no_result(0x4500, false), None);
+        let read = |id| CalleeLog::decode_for_profile(&bytes, 0, id, "aarch64", "macho");
+        assert!(read(profile::current().id).is_ok());
+        assert!(read(profile::before_outputs_027().id).is_err());
         Ok(())
     }
 
@@ -13557,11 +14011,12 @@ mod tests {
         let prior = profile::for_graph(profile::before_ssa_provenance(), &graph);
         let status = profile::for_graph(profile::before_individual_frame_declarations(), &graph);
         assert_eq!(status.id ^ prior.id, 1 << 105);
-        // Bits 60, 89, 93, 94, 96, 98 and 106 to 108 all select an ELF x86-64
-        // graph.
+        // Bits 60, 88, 89, 93, 94, 96, 98 and 106 to 108 all select an ELF
+        // x86-64 graph.
         assert_eq!(
             after.profile.id ^ status.id,
             (1 << 60)
+                | (1 << 88)
                 | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
@@ -13711,11 +14166,12 @@ mod tests {
         // Bit 108 asks the callee source a question of its own.
         let now = profile::before_caller_structs();
         assert_eq!(profile::before_loop_counter_names().id ^ now.id, 1 << 108);
-        // Bits 60, 89, 93, 94, 97 and 99 ask the callee source nothing new;
-        // bits 95, 96 and 98 each ask a question of their own.
+        // Bits 60, 89, 93, 94, 97, 99 and 109 ask the callee source nothing
+        // new; bits 88, 95, 96 and 98 each have questions of their own.
         assert_eq!(
             profile::current().id ^ now.id,
             (1 << 60)
+                | (1 << 88)
                 | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
@@ -13725,6 +14181,11 @@ mod tests {
                 | (1 << 98)
                 | (1 << 99)
                 | (1 << 108)
+                | (1 << 109)
+        );
+        assert_eq!(
+            source_digest_for_profile(profile::current().id),
+            source_digest_for_profile(profile::before_aarch64_ldg().id)
         );
         assert_eq!(
             source_digest_for_profile(profile::before_itanium_names().id),
@@ -13942,6 +14403,62 @@ mod tests {
             assert!(!manifest.matches_profile(other));
             manifest.semantic_profile = other.id;
             assert!(!manifest.matches_profile(other));
+        }
+        Ok(())
+    }
+
+    /// The pinned reader names a profile id this build does not know, also in
+    /// an artifact of its own version, and says nothing about any it knows.
+    #[test]
+    fn a_pinned_text_of_an_unknown_profile_says_so() -> Result<()> {
+        use crate::decompile::pipeline;
+        let root = TestStore::new()?;
+        let read =
+            |artifact: &str| read_decompilation_page(&root.0, BINARY_ID, ENTRY, artifact, 0, 100);
+        let graph = crate::ir::arm64e_x1_tests::graph(0xd960_0129, ENTRY, "next");
+        let known = profile::aarch64_system_dispatch();
+        let mut output = pipeline::run(&graph, &pipeline::Context::for_profile(known));
+        let ours = save_output(&root.0, BINARY_ID, GRAPH_ID, &output)?;
+        let page = read(&ours.artifact_id)?;
+        assert_eq!(page.unknown_profile, None);
+        let reply = serde_json::to_string(&page)?;
+        assert!(!reply.contains("unknown_profile"));
+
+        let id = output.profile.id | profile::NO_ROW;
+        output.profile = Box::leak(Box::new(SemanticProfile {
+            id,
+            ..*output.profile
+        }));
+        let theirs = save_output(&root.0, BINARY_ID, GRAPH_ID, &output)?;
+        let page = read(&theirs.artifact_id)?;
+        let unknown = page.unknown_profile.as_ref().context("no note")?;
+        assert_eq!(unknown.semantic_profile, id.to_string());
+        assert_eq!(unknown.made_by, ANALYZER_VERSION);
+        // The text is the stored one, and only the note is new in the reply.
+        let texts = |page: &DecompilationPage| -> Vec<_> {
+            page.lines.iter().map(|line| line.text.clone()).collect()
+        };
+        assert_eq!(texts(&page), texts(&read(&ours.artifact_id)?));
+        let fields = |reply: &str| -> Result<std::collections::BTreeSet<String>> {
+            let reply: serde_json::Map<String, serde_json::Value> = serde_json::from_str(reply)?;
+            Ok(reply.keys().cloned().collect())
+        };
+        let added: Vec<_> = fields(&serde_json::to_string(&page)?)?
+            .difference(&fields(&reply)?)
+            .cloned()
+            .collect();
+        assert_eq!(added, ["unknown_profile"]);
+
+        // Every manifest from before the profile table keeps its reply.
+        let (ir, ssa, result) = semantic_fixture();
+        let legacy = save_decompilation(&root.0, BINARY_ID, GRAPH_ID, &ir, &ssa, &result)?;
+        assert_eq!(read(&legacy.artifact_id)?.unknown_profile, None);
+        let mut manifest: Manifest = serde_json::from_str(GOLDEN_MANIFEST)?;
+        manifest.semantic_profile = 0;
+        assert_eq!(UnknownProfile::of(&manifest), None);
+        for schema in LEGACY_IR_SCHEMA_VERSION..=IR_SCHEMA_VERSION {
+            manifest.semantic_profile = semantic_profile_for_ir(schema);
+            assert_eq!(UnknownProfile::of(&manifest), None, "IR schema {schema}");
         }
         Ok(())
     }
@@ -14575,8 +15092,16 @@ mod tests {
             profile::before_outputs_025().id | (1 << 60)
         );
         assert_eq!(
-            profile::current().id,
+            profile::before_outputs_027().id,
             profile::before_outputs_026().id | (1 << 89)
+        );
+        assert_eq!(
+            profile::before_aarch64_ldg().id,
+            profile::before_outputs_027().id | (1 << 88)
+        );
+        assert_eq!(
+            profile::current().id,
+            profile::before_aarch64_ldg().id | (1 << 109)
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(
@@ -14585,7 +15110,7 @@ mod tests {
             "{}",
             name.display()
         );
-        let wide = x1.id | 1 << 88;
+        let wide = profile::current().id | profile::NO_ROW;
         let new = GOLDEN_MANIFEST.replace(
             "\"semantic_profile\":35,",
             &format!("\"semantic_profile\":\"{wide}\","),
@@ -14598,7 +15123,7 @@ mod tests {
             error.to_string().contains("invalid type: string"),
             "{error}"
         );
-        // A wide id no layer of this build claims names no profile, so the
+        // A wide id of a row this build does not have names no profile, so the
         // artifact is refused as unsupported, not served under another.
         assert!(profile::profile(wide).is_none());
         Ok(())

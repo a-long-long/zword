@@ -294,8 +294,11 @@ impl InstructionSet {
         match architecture {
             "x86_64" => Some(Self::X86),
             "i386" if matches!(format, "elf" | "pe" | crate::xbe::FORMAT) => Some(Self::X86_32),
-            // A 16-bit NE module is 16-bit x86 code, segmented.
-            crate::ne::ARCHITECTURE if format == crate::ne::FORMAT => Some(Self::X86_16),
+            // A 16-bit NE module and a DOS program are 16-bit x86 code,
+            // segmented.
+            crate::ne::ARCHITECTURE if matches!(format, crate::ne::FORMAT | crate::mz::FORMAT) => {
+                Some(Self::X86_16)
+            }
             // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
             "arm" if matches!(format, "elf" | "raw_firmware" | crate::gba::FORMAT) => {
                 Some(Self::Arm32(ArmMode::Arm))
@@ -1023,7 +1026,8 @@ impl<'a> InstructionDecoder<'a> {
 
     /// The decoder of a listing of `image` (`instruction_window`): it reads
     /// each instruction as the current analysis of the image does, which for
-    /// ARM32 ELF code is `DecodeProfile::Hints` (`analyze_function_as`). A
+    /// ARM32 ELF code is `DecodeProfile::Hints` and for a raw view with A32 code
+    /// `DecodeProfile::RawHints` (`analyze_function_as`). A
     /// function with an APCS frame decodes with `DecodeProfile::Frames`,
     /// which reads the same instructions and differs in the flow alone.
     /// The operands of ARM32 instructions are the corrected ones for every
@@ -1036,6 +1040,8 @@ impl<'a> InstructionDecoder<'a> {
     ) -> Self {
         let profile = if image.info.format == "elf" {
             DecodeProfile::Hints
+        } else if image.is_raw_a32_view() {
+            DecodeProfile::RawHints
         } else {
             DecodeProfile::Parallel
         };
@@ -1473,7 +1479,10 @@ pub use macho_cleanup::{
     MachoLsdaPersonalityEvidence, MachoLsdaTypeTableEvidence, PeExceptionScopeEvidence,
     PeExceptionScopeWitness, PeExceptionTermination, PeFh4Catch, PeFh4Evidence, PeFh4UnwindAction,
 };
-pub(crate) use macho_cleanup::{MACHO_DETACHED_WARNING_PREFIX, MACHO_PAD_ENTRY_WARNING};
+pub(crate) use macho_cleanup::{
+    MACHO_DETACHED_WARNING_PREFIX, MACHO_LONG_TABLE_WARNING, MACHO_PAD_ENTRY_WARNING,
+    MACHO_TYPED_TABLE_WARNING,
+};
 pub(crate) use mips_delay::{
     BEFORE_SLOT as MIPS_BEFORE_SLOT, LOCAL_CALL as MIPS_LOCAL_CALL, SLOT_END as MIPS_SLOT_END,
 };
@@ -1488,19 +1497,30 @@ pub(crate) use sparc_delay::{BEFORE_SLOT as SPARC_BEFORE_SLOT, SLOT_END as SPARC
 /// `analyze_function_as` call, on the analysing thread. Then an `SVC`
 /// continues at the next instruction, and A32 code decodes with
 /// `DecodeProfile::System` (coprocessor, `SVC` and media encodings).
-/// Earlier profiles and raw firmware views keep `SVC` a trap that ends the
-/// path and those A32 encodings without a flow.
+/// Earlier profiles keep `SVC` a trap that ends the path and those A32
+/// encodings without a flow, and so do views of raw Cortex-M flash. Other raw
+/// ARM32 views did until 0.2.7. In these, `CPS` and `CLREX` continue as well
+/// (`DecodeProfile::RawHints`).
 mod arm32_elf_current {
     use std::cell::Cell;
 
     use super::{ArmMode, InstructionSet};
 
+    /// Which rules are in force.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Rules {
+        Before,
+        Linked,
+        /// Those of [`Image::is_raw_a32_view`].
+        Raw,
+    }
+
     thread_local! {
-        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static ACTIVE: Cell<Rules> = const { Cell::new(Rules::Before) };
     }
 
     /// Restores the previous setting when dropped.
-    pub(super) struct Guard(bool);
+    pub(super) struct Guard(Rules);
 
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -1509,12 +1529,16 @@ mod arm32_elf_current {
         }
     }
 
-    pub(super) fn enter(returns: bool) -> Guard {
-        Guard(ACTIVE.with(|active| active.replace(returns)))
+    pub(super) fn enter(rules: Rules) -> Guard {
+        Guard(ACTIVE.with(|active| active.replace(rules)))
     }
 
     pub(super) fn active() -> bool {
-        ACTIVE.with(Cell::get)
+        ACTIVE.with(Cell::get) != Rules::Before
+    }
+
+    pub(super) fn raw() -> bool {
+        ACTIVE.with(Cell::get) == Rules::Raw
     }
 
     /// `SVC #imm`: Thumb `DF imm8`, or an unconditional A32 `EF imm24`.
@@ -2229,6 +2253,117 @@ pub(crate) mod closure_limits {
     }
 }
 
+/// Whether a graph of 0.2.7 is made of an image whose graphs that release
+/// changes ([`takes_outputs_027`]): set for one `analyze_whole_function` call,
+/// on the analysing thread. The summaries of callees are read from graphs that
+/// follow the same rules (`callee_effects`).
+pub(crate) mod outputs_027 {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(crate) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0);
+        }
+    }
+
+    pub(crate) fn enter(active: bool) -> Guard {
+        Guard(ACTIVE.replace(active))
+    }
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.get()
+    }
+}
+
+/// Whether the no-return closure examines the functions of a Mach-O image that
+/// have an exception table with their landing pads, and settles the cycles that
+/// these make ([`noreturn_closure`]): set for one `analyze_whole_function` call,
+/// on the analysing thread, under `AnalysisProfile::Current` itself. x86-64
+/// images have it from 0.2.6 on ([`takes_outputs_026`]), AArch64 ones from 0.2.7
+/// on ([`takes_outputs_027`]); under an earlier profile a function of the latter
+/// that has such a table counts as one that returns.
+pub(crate) mod landing_pad_proofs {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(crate) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0);
+        }
+    }
+
+    pub(crate) fn enter(active: bool) -> Guard {
+        Guard(ACTIVE.replace(active))
+    }
+
+    /// Only Mach-O images have the tables that are read for it. The rules of
+    /// 0.2.7 are for images of other formats, too, and those settle their cycles
+    /// as they did: the greatest solution there would call a cycle proven that
+    /// nothing is known about.
+    pub(crate) fn is_for(format: &str) -> bool {
+        format == "macho"
+    }
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.get()
+    }
+}
+/// Whether the check of a jump table in a PE image reads loader metadata of
+/// any size (`Image::read_static_dispatch_table`, `Image::read_i386_table`), or
+/// refuses a large one as every release up to 0.2.6 did. The graphs of 0.2.7
+/// read it, with whatever they ask about other functions: one-function
+/// commands, and plans with semantic bit 88.
+pub(crate) mod large_pe_metadata {
+    use super::AnalysisProfile;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// A graph of an earlier release is made on this thread.
+        static EARLIER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(crate) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EARLIER.set(self.0);
+        }
+    }
+
+    /// For the analysis of one function. A profile that is not the `Current`
+    /// of a release is asked within the graph of another function, or by an
+    /// earlier plan, and reads what that does.
+    pub(crate) fn enter(profile: AnalysisProfile) -> Guard {
+        let before = EARLIER.get();
+        match profile {
+            AnalysisProfile::Current => EARLIER.set(false),
+            AnalysisProfile::PreOutputs025
+            | AnalysisProfile::PreOutputs026
+            | AnalysisProfile::PreOutputs027 => EARLIER.set(true),
+            _ => {}
+        }
+        Guard(before)
+    }
+
+    pub(crate) fn is_read() -> bool {
+        !EARLIER.get() && crate::decompile::callee_reads::plan_has_outputs_027()
+    }
+}
+
 /// Whether the analysis of a Mach-O arm64 function runs under `Current`
 /// itself (one-function commands, sweeps v150 and v151): set for one
 /// `analyze_function_as` call, on the analysing thread. Then a Darwin
@@ -2361,6 +2496,12 @@ trait CodeSource {
     fn ne_far_pointer_slots(&self) -> Option<&BTreeMap<u64, crate::ne::NeRelocation>> {
         None
     }
+
+    /// The plain DOS program the code belongs to. Its relocations and the
+    /// conventions of DOS say where far transfers and interrupts lead.
+    fn mz(&self) -> Option<&crate::mz::Program> {
+        None
+    }
 }
 
 impl CodeSource for Image {
@@ -2382,6 +2523,10 @@ impl CodeSource for Image {
 
     fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
         aarch64::X1Decoder::for_image(self)
+    }
+
+    fn mz(&self) -> Option<&crate::mz::Program> {
+        Image::mz(self)
     }
 
     fn is_executable_address(&self, address: u64) -> bool {
@@ -2607,9 +2752,9 @@ pub(crate) enum AnalysisProfile {
     /// Sweep v88 before 0.2.6, with a loader-verified Intel stack-failure edge
     /// cut.
     MachoEarlyStackFailure,
-    /// `Current` of a thin Intel Mac executable whose loader data proves where
-    /// `___stack_chk_fail` is bound. No function is analyzed under it: the store
-    /// names the graphs apart (`store::MACHO_STACK_FAILURE_ANALYZER`).
+    /// `PreOutputs027` of a thin Intel Mac executable whose loader data proves
+    /// where `___stack_chk_fail` is bound. No function is analyzed under it: the
+    /// store names the graphs apart (`store::MACHO_STACK_FAILURE_ANALYZER`).
     MachoStackFailure,
     /// The same for a plan of sweep v88 from before that name, which goes on
     /// under the name it began with.
@@ -2712,13 +2857,22 @@ pub(crate) enum AnalysisProfile {
     /// these keep the analyzer names they had.
     PreOutputs025,
     /// `Current` as sweeps and one-function commands of 0.2.5 saved it. Plans
-    /// whose semantic key has bit 60 and lacks bit 89 arrive here. In the
-    /// images of [`takes_outputs_026`] calls that do not return are proven at
+    /// whose semantic key has bit 60 and lacks bits 88 and 89 arrive here. In
+    /// the images of [`takes_outputs_026`] calls that do not return are proven at
     /// most two calls deep and only where nothing continues behind the call.
+    ///
+    /// It is that of 0.2.6 for every other image, whose graphs that release did
+    /// not change; none of the rules of 0.2.7 apply ([`takes_outputs_027`]). The
+    /// graphs keep the analyzer names they had.
+    PreOutputs026,
+    /// `Current` as sweeps and one-function commands of 0.2.6 saved it. Plans
+    /// whose semantic key has bit 89 and lacks bit 88 arrive here; those of
+    /// 0.2.6 without bit 89 arrive as `PreOutputs026`, which is the same for
+    /// their images. None of the rules of 0.2.7 apply ([`takes_outputs_027`]).
     ///
     /// Identical to `Current` for every other format and architecture; the
     /// graphs keep the analyzer names they had.
-    PreOutputs026,
+    PreOutputs027,
     /// `Current` as Mach-O arm64 sweeps from v110 to v147 (v117 and v147
     /// among them) and one-function commands before v148 saved it: the
     /// compact unwind index is read with strictly increasing function
@@ -2869,6 +3023,7 @@ impl AnalysisProfile {
                 | Self::PreArm32ApcsFrames
                 | Self::PreOutputs025
                 | Self::PreOutputs026
+                | Self::PreOutputs027
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
                 | Self::PreClampedTables
@@ -2915,6 +3070,7 @@ impl AnalysisProfile {
             | Self::PreArm32ApcsFrames
             | Self::PreOutputs025
             | Self::PreOutputs026
+            | Self::PreOutputs027
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
             | Self::PreClampedTables
@@ -2960,14 +3116,15 @@ impl AnalysisProfile {
     /// so and every other one as v124 does; sweep v124 arrives as
     /// `PrePeAnySizeDirectory` and keeps the limits its plans were saved
     /// with. On an image of at most `LEGACY_DIRECTORY_ROWS` rows with no
-    /// such row the rules read the same rows. `PreOutputs025` and
-    /// `PreOutputs026` are `Current` here: a sweep asks before its profile is
-    /// resolved (`sweep::analyze_candidate`).
+    /// such row the rules read the same rows. `PreOutputs025`,
+    /// `PreOutputs026` and `PreOutputs027` are `Current` here: a sweep asks
+    /// before its profile is resolved (`sweep::analyze_candidate`).
     pub(crate) fn pe_unwind_rule(self, image: &Image) -> PeUnwindRule {
         match self {
             Self::Current
             | Self::PreOutputs025
             | Self::PreOutputs026
+            | Self::PreOutputs027
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
             | Self::PreUnguardedTables
@@ -3484,10 +3641,13 @@ fn analyze_function_for(
     // sweep planned before asks for an earlier profile (`PreXbeKernelImports`,
     // which analyzes it as `Current` does) and a key without the
     // explicit-returns layer, so its graphs keep their bytes.
-    // `PreOutputs025` and `PreOutputs026` are what `Current` was.
+    // `PreOutputs025` and the two behind it are what `Current` was.
     if matches!(
         profile,
-        AnalysisProfile::Current | AnalysisProfile::PreOutputs025 | AnalysisProfile::PreOutputs026
+        AnalysisProfile::Current
+            | AnalysisProfile::PreOutputs025
+            | AnalysisProfile::PreOutputs026
+            | AnalysisProfile::PreOutputs027
     ) && graph.format == "elf"
         && matches!(graph.architecture.as_str(), "aarch64" | "arm")
         && !image.elf_sweep_states_returns()
@@ -3506,12 +3666,22 @@ fn analyze_whole_function(
     inferred_arm_mode: Option<ArmMode>,
     code_only: bool,
 ) -> Result<FunctionGraph> {
-    // Only `Current` itself has the rules of 0.2.6. Plans without semantic
-    // bit 89 arrive as `PreOutputs026` or an earlier profile.
-    let outputs_026 = profile == AnalysisProfile::Current
-        && takes_outputs_026(&image.info.format, &image.info.architecture);
+    // Only `Current` itself has the rules of 0.2.7, and it and `PreOutputs027`
+    // those of 0.2.6. Plans without semantic bits 88 and 89 arrive as
+    // `PreOutputs026` or an earlier profile.
+    let outputs_027 = profile == AnalysisProfile::Current
+        && takes_outputs_027(&image.info.format, &image.info.architecture);
+    let _outputs_027_scope = outputs_027::enter(outputs_027);
+    let _large_metadata_scope = large_pe_metadata::enter(profile);
+    let outputs_026 = matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::PreOutputs027
+    ) && takes_outputs_026(&image.info.format, &image.info.architecture);
+    let _pads_scope = landing_pad_proofs::enter(
+        landing_pad_proofs::is_for(&image.info.format) && (outputs_026 || outputs_027),
+    );
     let profile = match profile {
-        AnalysisProfile::PreOutputs026 => AnalysisProfile::Current,
+        AnalysisProfile::PreOutputs026 | AnalysisProfile::PreOutputs027 => AnalysisProfile::Current,
         profile => profile,
     };
     // Only `Current` itself reads the ELF x86-64 tables no guard bounds
@@ -3618,7 +3788,10 @@ fn analyze_whole_function(
     // libunwind does (sweeps from v148, one-function commands). Earlier
     // Mach-O arm64 sweeps arrive as `PreMachoUnwindRows`, which is
     // `Current` with the strict reading, and older profiles keep theirs.
-    let macho_unwind_rows = if matches!(
+    // From 0.2.7 on the index is read for each function by itself.
+    let macho_unwind_rows = if outputs_027 {
+        crate::macho_unwind::RowOrder::ByFunction
+    } else if matches!(
         profile,
         AnalysisProfile::Current
             | AnalysisProfile::PreSystemSummaries
@@ -3852,7 +4025,9 @@ fn analyze_whole_function(
     // ELF i386, RISC-V, PowerPC and ARM32 images have both from 0.2.5 on.
     // Mach-O x86-64 settles its calls from 0.2.6 on.
     let noreturn_closure = (matches!(profile, AnalysisProfile::Current)
-        && (settles_noreturn_closure(image) || pe_noreturn_closure))
+        && (settles_noreturn_closure(image)
+            || pe_noreturn_closure
+            || (image.mz()).is_some_and(|program| !program.calls_everywhere())))
         || macho_noreturn
         || outputs_026
         || settles_later_elf_calls(image)
@@ -4166,6 +4341,32 @@ pub(crate) fn takes_outputs_026(format: &str, architecture: &str) -> bool {
     matches!((format, architecture), ("macho", "x86_64"))
 }
 
+/// Whether 0.2.7 changes the graphs of such an image: one analyzer id
+/// (`store::OUTPUTS_027_ANALYZER`) stands for every change of the release, so a
+/// kind of image whose graphs change belongs here. Every new plan has its bit
+/// (semantic bit 88, `sweep::rules`).
+///
+/// Mach-O arm64: the compact unwind index is read for each function by itself
+/// (`macho_unwind::RowOrder::ByFunction`), and a function that has an exception
+/// table is proven not to return by its landing pads ([`landing_pad_proofs`]), as
+/// in Mach-O x86-64 code since 0.2.6.
+///
+/// A raw view of an ARM32 image: its system instructions are read as those of
+/// ARM32 ELF code are ([`arm32_elf_current`]). Those of Cortex-M flash, which
+/// is such a view too, did not change; its graphs only have the new name.
+///
+/// PE images: a jump table is read whatever the size of the loader metadata
+/// ([`large_pe_metadata`]). The graphs of a smaller image only have the new
+/// name.
+pub(crate) fn takes_outputs_027(format: &str, architecture: &str) -> bool {
+    matches!(
+        (format, architecture),
+        ("macho", "aarch64" | "x86_64")
+            | ("raw_firmware", "arm")
+            | ("pe", "x86_64" | "aarch64" | "i386")
+    )
+}
+
 /// Whether a call that only reads its own address ([`only_reads_own_address`])
 /// enters no function in the current graphs of such an image, and starts none
 /// in its indexes and sweeps. PowerPC is not among them: its decoder takes a
@@ -4175,6 +4376,7 @@ pub(crate) fn knows_own_address_reads(format: &str, architecture: &str) -> bool 
     matches!(
         (format, architecture),
         ("elf" | "pe", "x86_64")
+            | (crate::mz::FORMAT, crate::ne::ARCHITECTURE)
             | (
                 "elf",
                 "i386" | crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE
@@ -4398,11 +4600,12 @@ fn analyze_function_as(
         Some(Some((_, _, architecture))) if !architecture.is_arm64() => InstructionSet::X86,
         _ => isa,
     };
-    let _elf_current_scope = arm32_elf_current::enter(
-        arm32_elf_core
-            && matches!(image.info.format.as_str(), "elf" | crate::gba::FORMAT)
-            && isa.arm_mode().is_some(),
-    );
+    let _elf_current_scope = arm32_elf_current::enter(match image.info.format.as_str() {
+        _ if !arm32_elf_core || isa.arm_mode().is_none() => arm32_elf_current::Rules::Before,
+        "elf" | crate::gba::FORMAT => arm32_elf_current::Rules::Linked,
+        _ if outputs_027::active() && image.is_raw_a32_view() => arm32_elf_current::Rules::Raw,
+        _ => arm32_elf_current::Rules::Before,
+    });
     let _gba_flow_scope = crate::gba_flow::enter(
         arm32_elf_current::active() && image.info.format == crate::gba::FORMAT,
     );
@@ -4726,6 +4929,9 @@ fn analyze_function_as(
     }
     if image.info.format == crate::ne::FORMAT {
         annotate_ne_relocations(image, &mut graph);
+    }
+    if let Some(program) = image.mz() {
+        annotate_dos_program(program, &mut graph);
     }
     if xbe_kernel_imports {
         annotate_xbe_kernel_imports(image, &mut graph);
@@ -5583,6 +5789,148 @@ pub(crate) fn ne_relocation_transfer(
     }
 }
 
+/// Note at each instruction of a DOS program what only the program or the
+/// function as a whole tells of it, for the lift, which sees one instruction
+/// at a time: where a far call or jump leads, the segment a relocated
+/// constant names, or why neither is known, and what
+/// [`crate::mz_frame`] follows over the function's paths (see
+/// [`crate::pe_metadata::PeImportTable`]). The graph's warnings then say why
+/// a path ends at an interrupt, and where one may end the program although
+/// its path goes on.
+fn annotate_dos_program(program: &crate::mz::Program, graph: &mut FunctionGraph) {
+    use crate::mz::{Facts, Step};
+    use crate::mz_frame::{self, Kind};
+    use iced_x86::{FlowControl, Mnemonic, Register};
+    let FunctionGraph {
+        entry,
+        blocks,
+        warnings,
+        status,
+        ..
+    } = graph;
+    // By address: the value or the reason, and the facts.
+    let mut notes = BTreeMap::<u64, (u64, Option<String>, Facts)>::new();
+    let mut followed = Vec::with_capacity(blocks.len());
+    for block in blocks.iter() {
+        let mut ah = crate::mz::Ah::default();
+        let mut rows = Vec::with_capacity(block.instructions.len());
+        let mut previous: Option<iced_x86::Instruction> = None;
+        for record in &block.instructions {
+            let mut buffer = [0; 15];
+            let decoded = record_bytes(record, &mut buffer).map(|bytes| {
+                let decoded =
+                    InstructionDecoder::new(InstructionSet::X86_16, bytes, record.address).decode();
+                (decoded, program.segment_word(record.address, bytes))
+            });
+            let Some((DecodedInstruction::X86(instruction), word)) = decoded else {
+                previous = None;
+                continue;
+            };
+            let step = program.step(record.address, &instruction, ah);
+            ah.pass(&instruction, word.is_some());
+            let mut facts = Facts::default();
+            let mut value = 0;
+            let mut reason = None;
+            let mut kind = Kind::Plain;
+            let after = |mnemonic, register| {
+                previous.as_ref().is_some_and(|previous| {
+                    previous.mnemonic() == mnemonic && previous.op0_register() == register
+                })
+            };
+            if crate::mz::pushes_own_address(record.address, &instruction) {
+                kind = Kind::Address;
+            } else if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                let pushed = after(Mnemonic::Push, Register::CS);
+                if let Some((change, near_to_far)) = program.call_change(record.address, pushed) {
+                    facts.call = Some(change);
+                    facts.near_to_far = near_to_far;
+                }
+                kind = Kind::Call(facts.call.map(i64::from));
+            }
+            // The operands of `cwd` are not written out.
+            facts.sign_in_dx =
+                instruction.mnemonic() == Mnemonic::Idiv && after(Mnemonic::Cwd, Register::None);
+            match (step, word) {
+                (Some(Step::Far { target, .. }), _) => {
+                    facts.named = true;
+                    value = target;
+                }
+                (Some(Step::Unknown { reason: why }), _) => reason = Some(why),
+                (Some(Step::Returns { known, service }), _) => {
+                    let vector = instruction.immediate8();
+                    kind = Kind::Interrupt(mz_frame::interrupt_changes(vector, service));
+                    facts.service = service;
+                    if !known {
+                        *status = AnalysisStatus::Partial;
+                        push_warning(warnings, dos_warning(record.address, crate::mz::AH_UNKNOWN));
+                        reason = Some(crate::mz::AH_UNKNOWN.to_owned());
+                    }
+                }
+                (Some(Step::Exit { setter, service }), _) => {
+                    let why = setter.map_or_else(
+                        || "this interrupt does not come back".to_owned(),
+                        |setter| format!("the AH set at 0x{setter:x} ends the program here"),
+                    );
+                    push_warning(warnings, dos_warning(record.address, &why));
+                    facts.service = service;
+                }
+                (None, Some(Ok(word))) => {
+                    facts.named = true;
+                    value = word.into();
+                }
+                (None, Some(Err(why))) => reason = Some(why.to_owned()),
+                (None, None) => {}
+            }
+            if reason.is_some() || facts != Facts::default() {
+                notes.insert(record.address, (value, reason, facts));
+            }
+            previous = Some(instruction);
+            rows.push(mz_frame::Row { instruction, kind });
+        }
+        followed.push(mz_frame::Block {
+            start: block.start,
+            successors: block.successors.to_vec(),
+            rows,
+        });
+    }
+    let found = mz_frame::follow(*entry, &followed, usize::MAX).unwrap_or_default();
+    for (address, left) in found.returns {
+        notes.entry(address).or_default().2.left = Some(left);
+    }
+    for (address, down) in found.direction {
+        notes.entry(address).or_default().2.direction = Some(down);
+    }
+    for record in blocks.iter_mut().flat_map(|block| &mut block.instructions) {
+        let Some((value, reason, facts)) = notes.remove(&record.address) else {
+            continue;
+        };
+        let text = |text| crate::pe_metadata::PeString {
+            text,
+            file_offset: 0,
+        };
+        record.pe_import = Some(Box::new(PeImportTransfer {
+            use_site: pe_import_calls::PeImportUse {
+                slot_address: record.address,
+                load_address: record.address,
+                setup_address: None,
+            },
+            target: crate::pe_metadata::PeImportTarget {
+                slot_address: value,
+                iat_file_offset: 0,
+                descriptor_file_offset: 0,
+                lookup_file_offset: facts.pack(),
+                library: text(String::new()),
+                name: reason.map(text),
+                ordinal: None,
+                table: crate::pe_metadata::PeImportTable::DosProgram,
+            },
+        }));
+    }
+}
+
 fn annotate_pe_imports(image: &Image, graph: &mut FunctionGraph, isa: InstructionSet) {
     let mut unread = Vec::new();
     for block in &mut graph.blocks {
@@ -6081,9 +6429,17 @@ fn function_end_calls(
             (end <= next).then(|| format!("the unwind row 0x{start:x}..0x{end:x} ends with it"))
         })
         .or_else(|| {
-            let own = direct_record_target(isa, record);
+            // They are in order. Most calls have none close behind them.
+            let first = graph.call_targets.partition_point(|&start| start < next);
+            let close = graph.call_targets[first..]
+                .iter()
+                .take_while(|&&start| start - next <= MAX_CALL_PADDING);
+            if close.clone().all(|&start| start == graph.entry) {
+                return None;
+            }
+            let own = record_target(image, isa, record);
             let called = |start: u64| {
-                start != graph.entry && Some(start) != own && graph.call_targets.contains(&start)
+                start != graph.entry && Some(start) != own && close.clone().any(|&at| at == start)
             };
             match after_call(image, isa, next, &called)? {
                 AfterCall::DeclaredStart(start) => Some(format!(
@@ -6270,6 +6626,7 @@ fn select_tail_jumps_to(
         // jump thunk: its body is elsewhere, in another function.
         let thunk = record.address == graph.entry && target < graph.entry;
         if !(declared.is_some() || thunk || (pe_leaf && padded_start(target)))
+            || direct_record_target(isa, record) != Some(target)
             || offsets
                 .get_or_insert_with(|| match isa {
                     InstructionSet::X86 | InstructionSet::X86_32 => {
@@ -6279,7 +6636,6 @@ fn select_tail_jumps_to(
                 })
                 .get(&record.address)
                 != Some(&0)
-            || direct_record_target(isa, record) != Some(target)
         {
             continue;
         }
@@ -6309,6 +6665,47 @@ fn select_tail_jumps_to(
     found
 }
 
+fn is_write(access: iced_x86::OpAccess) -> bool {
+    use iced_x86::OpAccess;
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+/// The registers an x86 instruction of the most common kinds writes, or a part
+/// of which it writes, as `InstructionInfoFactory` lists them for every
+/// instruction at a much higher cost. Not the flags. `None` for any other
+/// instruction.
+fn written_by_common(instruction: &iced_x86::Instruction) -> Option<[iced_x86::Register; 2]> {
+    use iced_x86::Register;
+    let first = || match instruction.op0_kind() {
+        OpKind::Register => instruction.op0_register(),
+        _ => Register::None,
+    };
+    let pointer = || match instruction.code_size() {
+        iced_x86::CodeSize::Code64 => Register::RSP,
+        _ => Register::ESP,
+    };
+    match instruction.mnemonic() {
+        Mnemonic::Cmp | Mnemonic::Test => Some([Register::None; 2]),
+        Mnemonic::Mov
+        | Mnemonic::Lea
+        | Mnemonic::Add
+        | Mnemonic::Sub
+        | Mnemonic::And
+        | Mnemonic::Or
+        | Mnemonic::Xor
+        | Mnemonic::Movzx
+        | Mnemonic::Movsx
+        | Mnemonic::Movsxd => Some([first(), Register::None]),
+        Mnemonic::Push => Some([pointer(), Register::None]),
+        Mnemonic::Pop => Some([pointer(), first()]),
+        _ if instruction.is_jcc_short_or_near() => Some([Register::None; 2]),
+        _ => None,
+    }
+}
+
 /// Most times one block is visited when following the stack pointer, past
 /// the first: each block's state can only lose known values, and it has
 /// 16 of them.
@@ -6336,7 +6733,7 @@ fn x86_stack_offsets(
     own_address: impl Fn(&InstructionRecord, u64) -> bool,
     isa: InstructionSet,
 ) -> BTreeMap<u64, i64> {
-    use iced_x86::{InstructionInfoFactory, OpAccess, Register};
+    use iced_x86::{InstructionInfoFactory, Register};
     let wide = isa == InstructionSet::X86;
     let word = if wide { 8 } else { 4 };
     type State = [Option<i64>; 16];
@@ -6422,20 +6819,25 @@ fn x86_stack_offsets(
             let before = state;
             // Every general register the instruction writes is unknown
             // unless a rule below says what it holds.
-            let info = factory.info(&instruction);
-            for used in info.used_registers() {
-                if matches!(
-                    used.access(),
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                ) && let Some(number) = gpr(if wide {
-                    used.register().full_register()
+            let mut forget = |register: Register| {
+                if let Some(number) = gpr(if wide {
+                    register.full_register()
                 } else {
-                    used.register().full_register32()
+                    register.full_register32()
                 }) {
                     state[number] = None;
+                }
+            };
+            if instruction.mnemonic() == Mnemonic::Call {
+                // The rules say what every register holds.
+            } else if let Some(written) = written_by_common(&instruction) {
+                written.into_iter().for_each(forget);
+            } else {
+                let info = factory.info(&instruction);
+                for used in info.used_registers() {
+                    if is_write(used.access()) {
+                        forget(used.register());
+                    }
                 }
             }
             match (instruction.mnemonic(), to, from, immediate) {
@@ -6661,7 +7063,7 @@ fn record_reads_own_address(image: &Image, record: &InstructionRecord, target: u
 /// reads its own address, in an analysis that takes such a call for what it
 /// is ([`call_cycles`]).
 fn called_function(image: &Image, isa: InstructionSet, record: &InstructionRecord) -> Option<u64> {
-    direct_record_target(isa, record)
+    record_target(image, isa, record)
         .filter(|&target| !record_reads_own_address(image, record, target))
 }
 
@@ -6795,6 +7197,21 @@ fn drop_own_address_reads(image: &Image, isa: InstructionSet, graph: &mut Functi
     graph
         .call_targets
         .retain(|target| !read.contains(target) || called.contains(target));
+}
+
+/// [`direct_record_target`], with the target a relocation of a DOS program
+/// gives a far call or jump.
+fn record_target(image: &Image, isa: InstructionSet, record: &InstructionRecord) -> Option<u64> {
+    match image.mz() {
+        Some(program) => program.transfer_target(record.address),
+        None => direct_record_target(isa, record),
+    }
+}
+
+/// Whether `record` ends a DOS program, in a graph no other interrupt of
+/// which ends a path without a warning.
+fn is_dos_exit(image: &Image, record: &InstructionRecord) -> bool {
+    record.flow == "trap" && image.mz().is_some() && record.bytes.as_str().starts_with("cd")
 }
 
 /// Calls in `graph` that evidence says do not return, with the evidence as
@@ -7105,13 +7522,19 @@ fn proof_evidence(image: &Image, proof: NoReturnProof) -> (String, bool) {
     } else {
         "it"
     };
-    let reason = if !proof.call_free && proof.grounded {
+    let reason = if proof.ends_program {
+        format!(
+            "every path of the {} instructions reachable from {from} ends the DOS program",
+            proof.instructions
+        )
+    } else if !proof.call_free && proof.grounded {
         // What the tables of a Mach-O image say ([`Image::macho_handlers`]).
         let tables = match (&*image.info.format, &*image.info.architecture) {
-            ("macho", "x86_64") if proof.landing_pads => {
+            ("macho", _) if proof.landing_pads => {
                 "; LC_FUNCTION_STARTS lists it, and its exception table was read"
             }
-            ("macho", "x86_64") => {
+            // The compact unwind rows or a frame description.
+            ("macho", _) if landing_pad_proofs::active() => {
                 "; LC_FUNCTION_STARTS lists it, and its unwind rows name no exception table"
             }
             ("macho", _) => {
@@ -7119,8 +7542,13 @@ fn proof_evidence(image: &Image, proof: NoReturnProof) -> (String, bool) {
             }
             _ => "",
         };
+        let traps = if proof.traps {
+            " or in a trap it branches to"
+        } else {
+            ""
+        };
         format!(
-            "every path of the {} instructions reachable from {from} ends in a call that does not return{tables}",
+            "every path of the {} instructions reachable from {from} ends in a call that does not return{traps}{tables}",
             proof.instructions
         )
     } else {
@@ -7161,19 +7589,26 @@ pub(crate) struct NoReturnProof {
     /// `BL runtime.newstack; UNDEF`), where control comes back another
     /// way. Here no path ends in a trap: every path hands control to a
     /// function that itself never returns (GNU `xalloc_die`: `error`,
-    /// then `abort`).
+    /// then `abort`). In Mach-O code from 0.2.7 on a path may also end in a
+    /// trap that the program branches to ([`every_trap_is_decided`]).
     pub grounded: bool,
+    /// The proof is grounded, and some of the paths end in such a trap.
+    pub traps: bool,
     /// The function has an exception table, and the code reached from its
-    /// landing pads was traversed too (Mach-O x86-64, see
-    /// `noreturn_closure`).
+    /// landing pads was traversed too (Mach-O, see `noreturn_closure`).
     pub landing_pads: bool,
+    /// Code of a DOS program every path of which ends in an interrupt that
+    /// ends the program, or in a call for which that holds. DOS takes the
+    /// control there, so it does not matter whether a call on the way
+    /// returned.
+    pub ends_program: bool,
 }
 
 impl NoReturnProof {
     /// Whether the proof removes a call's fallthrough without evidence at
     /// the call site.
     pub fn stands_alone(self) -> bool {
-        self.call_free || self.grounded
+        self.call_free || self.grounded || self.ends_program
     }
 }
 
@@ -7466,6 +7901,9 @@ fn is_arm32_trap(image: &Image, mode: ArmMode, bytes: &[u8]) -> bool {
     }
 }
 
+/// Padding skipped behind a call: one alignment unit of either architecture.
+const MAX_CALL_PADDING: u64 = 16;
+
 /// The bytes at `next`, the address after a call, when they are not a
 /// continuation of the calling function (see [`dead_fallthrough`]).
 /// `is_start` says which addresses start a function.
@@ -7475,15 +7913,15 @@ fn after_call(
     next: u64,
     is_start: &dyn Fn(u64) -> bool,
 ) -> Option<AfterCall> {
-    /// Padding skipped: one alignment unit of either architecture.
-    const MAX_PADDING: u64 = 16;
+    #[cfg(test)]
+    CALL_READS.with(|count| count.set((count.get().0, count.get().1 + 1)));
     if !image.is_executable_address(next) {
         return Some(AfterCall::NotExecutable);
     }
-    let mut buffer = [0; MAX_PADDING as usize + 15];
+    let mut buffer = [0; MAX_CALL_PADDING as usize + 15];
     let bytes = image.read_code_into(next, &mut buffer).ok()?;
     let mut offset = 0_u64;
-    while offset <= MAX_PADDING {
+    while offset <= MAX_CALL_PADDING {
         let cursor = next.checked_add(offset)?;
         if is_start(cursor) {
             return Some(AfterCall::DeclaredStart(cursor));
@@ -7612,6 +8050,10 @@ fn is_i386_padding(instruction: &iced_x86::Instruction) -> bool {
 /// The import slot a stub at `target` jumps through, when that slot is
 /// bound to a well-known noreturn name.
 fn import_stub(image: &Image, target: u64, isa: InstructionSet) -> Option<(u64, String)> {
+    // The code at the target need not be read where no slot has such a name.
+    if image.info.format == "elf" && image.noreturn_names().slots.is_empty() {
+        return None;
+    }
     let slot = stub_slot(image, target, isa)?;
     image
         .noreturn_stub_name(target, slot)
@@ -7671,19 +8113,52 @@ fn arm64_pe_stub_slot(image: &Image, address: u64) -> Option<u64> {
 
 /// The import slot a stub at `target` jumps through.
 fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
-    // What stands in x86-64 code says it all, whatever the graphs settle.
-    if isa != InstructionSet::X86 {
-        return read_stub_slot(image, target, isa);
+    #[cfg(test)]
+    CALL_READS.with(|count| count.set((count.get().0 + 1, count.get().1)));
+    let context = stub_context(isa);
+    if context.is_some_and(|context| image.known_no_stub(target, context)) {
+        return None;
     }
-    image.known_stub_slot(target).unwrap_or_else(|| {
-        let slot = read_stub_slot(image, target, isa);
+    // What stands in x86-64 code says it all, whatever the graphs settle.
+    let kept = isa == InstructionSet::X86;
+    if kept && let Some(slot) = image.known_stub_slot(target) {
+        return slot;
+    }
+    let slot = read_stub_slot(image, target, isa);
+    if kept {
         image.keep_stub_slot(target, slot);
-        slot
+    }
+    if let Some(context) = context.filter(|_| slot.is_none()) {
+        image.keep_no_stub(target, context);
+    }
+    slot
+}
+
+/// All that [`read_stub_slot`] goes by besides the image and the address, as a
+/// number from one to fifteen. None where it reads no code.
+fn stub_context(isa: InstructionSet) -> Option<u8> {
+    let cycles = u8::from(call_cycles::active());
+    Some(match isa {
+        InstructionSet::X86 => 1,
+        InstructionSet::Aarch64 => 2,
+        InstructionSet::X86_32 => 3 + 2 * u8::from(pe_import_calls::pe32_ends::active()) + cycles,
+        InstructionSet::Arm32(ArmMode::Arm) => 7 + u8::from(arm32_extra_loads::active()),
+        InstructionSet::Arm32(ArmMode::Thumb) => 9 + u8::from(arm32_extra_loads::active()),
+        InstructionSet::Riscv(_) => 11 + cycles,
+        _ => return None,
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often the code at the target of a call was asked about
+    /// ([`stub_slot`]) on this thread, and the code behind one ([`after_call`]).
+    static CALL_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 fn read_stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
-    if !image.is_executable_address(target) {
+    // No 16-bit format has such stubs.
+    if isa == InstructionSet::X86_16 || !image.is_executable_address(target) {
         return None;
     }
     // One whose slot depends on more than its own bytes is in a table.
@@ -7821,6 +8296,10 @@ fn proves_no_return(
     isa: InstructionSet,
     depth: u32,
 ) -> Option<NoReturnProof> {
+    // Each call has a function of its own there, and proves nothing.
+    if (image.mz()).is_some_and(crate::mz::Program::calls_everywhere) {
+        return None;
+    }
     let key = proof_key(isa, depth);
     if let Some(known) = image.noreturn_proof(target, key) {
         return known;
@@ -7900,6 +8379,75 @@ fn proof_graph(
     )
 }
 
+/// Whether a trap that the program branches to leaves a no-return proof
+/// grounded ([`every_trap_is_decided`]): in Mach-O code, x86-64 and AArch64,
+/// from 0.2.7 on.
+///
+/// Not in ELF code. In the Linux kernel a `UD2` or a `BRK` behind a condition
+/// is also how a warning is raised (`WARN_ON`), and the kernel goes on behind
+/// it: its handler looks the address up in a table and steps over the trap.
+fn decides_by_traps(image: &Image) -> bool {
+    image.info.format == "macho" && outputs_027::active()
+}
+
+/// Whether the program decided for every trap that `graph` reaches: a
+/// conditional branch lies between the trap and the last call before it, on
+/// every way there from the entry `target` and from the landing pads `pads`.
+///
+/// A trap right behind a call says that the compiler expected nothing to come
+/// back, or that nothing is meant to stand there. It says nothing about the
+/// call, which may return in another way ([`NoReturnProof::call_free`]). One
+/// that a condition leads to is a check that failed. Rust's `Arc` ends the
+/// process by it when a reference count runs over. In ripgrep 14.1.1 for Apple
+/// silicon every panic passes through such a check.
+///
+/// - The entry is no call. Only a function that makes no call can reach a trap
+///   from there without a condition, and `call_free` says all about that one.
+/// - A landing pad runs because a call was left by an exception, so it counts
+///   as standing behind a call.
+/// - Only traps that nothing goes on behind count
+///   ([`darwin_ends::ends_the_program`]).
+///
+/// The default of a switch is behind the condition that guards its table. But
+/// a function that jumps through a table counts as one that returns
+/// ([`examine_no_return`]), so this is only asked about one made of compares.
+fn every_trap_is_decided(
+    graph: &FunctionGraph,
+    isa: InstructionSet,
+    target: u64,
+    pads: &[u64],
+) -> bool {
+    // Block starts to walk from, with whether the way there made a call and
+    // took no conditional branch since.
+    let mut open: Vec<(u64, bool)> = pads.iter().map(|&pad| (pad, true)).collect();
+    open.push((target, false));
+    let mut seen = BTreeSet::new();
+    while let Some((start, mut behind_call)) = open.pop() {
+        if !seen.insert((start, behind_call)) {
+            continue;
+        }
+        let Ok(index) = graph
+            .blocks
+            .binary_search_by_key(&start, |block| block.start)
+        else {
+            return false;
+        };
+        let block = &graph.blocks[index];
+        for record in &block.instructions {
+            match record.flow.as_str() {
+                "call" | "indirect_call" => behind_call = true,
+                "conditional_branch" => behind_call = false,
+                "trap" if behind_call || !darwin_ends::ends_the_program(isa, record) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        open.extend(block.successors.iter().map(|&next| (next, behind_call)));
+    }
+    true
+}
+
 /// Whether nothing reachable from `target` returns, given `first`, its
 /// [`proof_graph`] with every call falling through, and `strengths`, the
 /// calls of that graph that do not return with whether the evidence of each
@@ -7958,6 +8506,7 @@ fn examine_no_return(
             if ends
                 .as_ref()
                 .is_some_and(|ends| ends.ends_path(block, record))
+                || is_dos_exit(image, record)
             {
                 return true;
             }
@@ -8019,6 +8568,8 @@ fn examine_no_return(
     // Grounded: every path ends in a call with evidence of its own; no
     // trap and no indirect branch is reachable. (A call on the way may
     // return or not; either way the path ends in one that does not.)
+    // In Mach-O code from 0.2.7 on a trap the program decided for is as
+    // good an end.
     // Only where the unwind table shows that no handler covers the
     // function (an x86-64 ELF row without a language-specific data
     // area): a function with a landing pad or an exception filter may
@@ -8036,6 +8587,11 @@ fn examine_no_return(
             .collect();
         strengths.retain(|(address, ..)| reached.contains(address));
     }
+    let traps = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .any(|record| record.flow == "trap");
     let literals = Literals::default();
     let grounded = strengths.iter().all(|(_, _, strong)| *strong)
         && !strengths.is_empty()
@@ -8048,9 +8604,13 @@ fn examine_no_return(
             .all(|record| {
                 matches!(
                     record.flow.as_str(),
-                    "next" | "call" | "indirect_call" | "conditional_branch" | "branch"
+                    "next" | "call" | "indirect_call" | "conditional_branch" | "branch" | "trap"
                 )
             })
+        && (!traps
+            || by_site
+                && decides_by_traps(image)
+                && every_trap_is_decided(graph, isa, target, reach.pads.unwrap_or_default()))
         && (!by_site
             || graph
                 .blocks
@@ -8063,10 +8623,18 @@ fn examine_no_return(
                         .any(|(address, ..)| *address == record.address)
                         || literals.continues_after(image, graph, isa, record)
                 }));
+    // Under `strengths` no call is one that only its site says something of.
+    let records = || graph.blocks.iter().flat_map(|block| &block.instructions);
+    let ends_program = image.mz().is_some()
+        && strengths.iter().all(|(_, _, strong)| *strong)
+        && (!strengths.is_empty() || records().any(|record| is_dos_exit(image, record)))
+        && records().all(|record| record.flow != "trap" || is_dos_exit(image, record));
     Some(NoReturnProof {
         instructions: graph.instruction_count,
         call_free,
         grounded,
+        ends_program,
+        traps: grounded && traps,
         landing_pads: reach.pads.is_some(),
     })
 }
@@ -8659,6 +9227,30 @@ impl DecodedInstructions {
     }
 }
 
+/// An exit of a DOS program proved by the AH set before it, when a transfer
+/// to `target` enters after the instruction that set it: AH is not known
+/// there on every path, so the interrupt may come back. Its record goes on
+/// to the next instruction, whose address this returns.
+fn enter_dos_exit(
+    target: u64,
+    exits: &mut BTreeMap<u64, (u64, u64)>,
+    decoded: &mut DecodedInstructions,
+) -> Option<u64> {
+    let (&address, &(setter, next)) = exits.range(target..).next()?;
+    if setter >= target {
+        return None;
+    }
+    exits.remove(&address);
+    let record = decoded.get_mut(&address)?;
+    record.flow = Flow::from_static("next");
+    record.successors.push(next);
+    Some(next)
+}
+
+fn dos_warning(address: u64, reason: &str) -> String {
+    format!("{}0x{address:x}: {reason}", crate::mz::WARNING_PREFIX)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
     source: &impl CodeSource,
@@ -8773,6 +9365,10 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
     // Jumps of a Game Boy Advance ROM, each after the first of the
     // instructions before it that tell what it is.
     let mut explained_jumps = Vec::new();
+    // Interrupts that end a DOS program because of the AH set before them:
+    // the instruction that set it and the next one.
+    let mut dos_exits = BTreeMap::<u64, (u64, u64)>::new();
+    let dos = source.mz();
     // Iced initializes its x86 formatting tables on first use.
     let mut formatter = None;
     let mut text_scratch = String::new();
@@ -8819,7 +9415,13 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                     .read_code(entry, 4 * crate::arm32::APCS_PROLOGUE_WORDS)
                     .is_ok_and(|bytes| crate::arm32::a32_apcs_prologue(&bytes, true))
             {
-                DecodeProfile::Frames
+                if arm32_elf_current::raw() {
+                    DecodeProfile::RawFrames
+                } else {
+                    DecodeProfile::Frames
+                }
+            } else if arm32_elf_current::raw() {
+                DecodeProfile::RawHints
             } else {
                 DecodeProfile::Hints
             }
@@ -8881,6 +9483,7 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
         // Where the next record above this path begins, once one below the
         // highest was looked for. The path itself adds none behind it.
         let mut free_until = 0;
+        let mut dos_ah = crate::mz::Ah::default();
         loop {
             if source.already_decoded(cursor) {
                 break;
@@ -9176,7 +9779,95 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                 let mut jump_table = None;
                 let mut stop = false;
                 let mut leaves = false;
+                // The transfers only a DOS program has (`crate::mz`).
+                let mut dos_label = None;
+                if let Some(program) = dos
+                    && flow.is_some()
+                    && let DecodedInstruction::X86(x86) = &instruction
+                {
+                    use crate::mz::Step;
+                    let step = program.step(current, x86, dos_ah);
+                    dos_ah.pass(x86, !program.patches(current, length).is_empty());
+                    // An exit some branch already enters after its AH is set.
+                    let step = match step {
+                        Some(Step::Exit {
+                            setter: Some(setter),
+                            ..
+                        }) if leaders.range(setter + 1..=current).next().is_some() => {
+                            Some(Step::Returns {
+                                known: false,
+                                service: None,
+                            })
+                        }
+                        step => step,
+                    };
+                    dos_label = step.map(|step| match step {
+                        Step::Far { call: true, target } => {
+                            calls.insert(current, target);
+                            if let Some(evidence) = noreturn.get(&current) {
+                                push_warning(&mut warnings, evidence.clone());
+                                stop = true;
+                            } else {
+                                successors.push(next);
+                            }
+                            "call"
+                        }
+                        // Another function, as a tail jump's target is.
+                        Step::Far {
+                            call: false,
+                            target,
+                        } => {
+                            successors.push(target);
+                            push_warning(
+                                &mut warnings,
+                                format!(
+                                    "{TAIL_JUMP_WARNING_PREFIX}jump at 0x{current:x} to \
+                                     0x{target:x}, a far jump whose segment a relocation patches"
+                                ),
+                            );
+                            stop = true;
+                            leaves = true;
+                            "branch"
+                        }
+                        Step::Returns { .. } => {
+                            successors.push(next);
+                            "next"
+                        }
+                        Step::Exit { setter, .. } => {
+                            if let Some(setter) = setter
+                                && next >> 16 == current >> 16
+                            {
+                                dos_exits.insert(current, (setter, next));
+                            }
+                            stop = true;
+                            "trap"
+                        }
+                        Step::Unknown { reason } => {
+                            partial = true;
+                            push_warning(&mut warnings, dos_warning(current, &reason));
+                            match flow {
+                                Some(FlowControl::Call | FlowControl::IndirectCall) => {
+                                    successors.push(next);
+                                    "call"
+                                }
+                                Some(FlowControl::Interrupt) => {
+                                    stop = true;
+                                    "trap"
+                                }
+                                Some(FlowControl::Return) => {
+                                    stop = true;
+                                    "return"
+                                }
+                                _ => {
+                                    stop = true;
+                                    "branch"
+                                }
+                            }
+                        }
+                    });
+                }
                 let label = match flow {
+                    Some(_) if dos_label.is_some() => dos_label.unwrap_or_default(),
                     Some(flow) => match flow {
                         FlowControl::Next => {
                             successors.push(next);
@@ -9601,6 +10292,14 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                         }
                         if leaders.insert(target) {
                             queue.push_back(target);
+                            let mut entered = target;
+                            while let Some(next) =
+                                enter_dos_exit(entered, &mut dos_exits, &mut decoded)
+                                && leaders.insert(next)
+                            {
+                                queue.push_back(next);
+                                entered = next;
+                            }
                         }
                     }
                 }
@@ -9671,7 +10370,14 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                 if isa == InstructionSet::X86_16 && (next >> 16) != (current >> 16) {
                     // A 16-bit fall-through leaves its segment's 64 KiB
                     // window: the next segment is a separate code window.
-                    if leaders.insert(next) {
+                    // In a DOS program the offset wraps instead.
+                    if dos.is_some() {
+                        partial = true;
+                        push_warning(
+                            &mut warnings,
+                            dos_warning(current, "code runs past the end of its 64 KiB segment"),
+                        );
+                    } else if leaders.insert(next) {
                         queue.push_back(next);
                     }
                     stop_path = true;
@@ -10020,13 +10726,22 @@ fn finish_graph(
     warnings.sort();
     warnings.dedup();
     let instruction_count = blocks.iter().map(|block| block.instructions.len()).sum();
-    let call_targets = blocks
-        .iter()
-        .flat_map(|block| block.instructions.iter())
-        .filter_map(|instruction| calls.get(&instruction.address).copied())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // No call has its address in this range, so nearly no instruction is
+    // looked for.
+    let mut without_calls = 0..0;
+    let mut call_targets = Vec::new();
+    for instruction in blocks.iter().flat_map(|block| &block.instructions) {
+        let address = instruction.address;
+        if without_calls.contains(&address) {
+            continue;
+        }
+        match calls.range(address..).next() {
+            Some((&call, &target)) if call == address => call_targets.push(target),
+            next => without_calls = address..next.map_or(u64::MAX, |(&call, _)| call),
+        }
+    }
+    call_targets.sort_unstable();
+    call_targets.dedup();
     FunctionGraph {
         schema_version: 2,
         exception_cleanup: None,
@@ -10498,6 +11213,8 @@ pub(crate) fn test_x64_graph(bytes: &[u8], base: u64, entry: u64) -> FunctionGra
 
 #[cfg(test)]
 mod grown_elf;
+#[cfg(test)]
+mod large_pe_metadata_tests;
 #[cfg(test)]
 #[path = "../tests/common/later_elf.rs"]
 pub(crate) mod later_elf;
@@ -11373,6 +12090,47 @@ mod tests {
         fn windows_system_services(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn the_common_instructions_write_the_registers_the_decoder_lists() {
+        let mut factory = iced_x86::InstructionInfoFactory::new();
+        let mut agreed = BTreeSet::new();
+        for (bits, prefixes) in [
+            (32, &[&[][..], &[0x66], &[0xf2]][..]),
+            (
+                64,
+                &[&[], &[0x66], &[0xf3], &[0x48], &[0x45], &[0x66, 0x4f]],
+            ),
+        ] {
+            let opcodes = (0..=u8::MAX).map(|one| vec![one]);
+            let opcodes = opcodes.chain((0..=u8::MAX).map(|two| vec![0x0f, two]));
+            for opcode in opcodes {
+                for (modrm, prefix) in
+                    (0..=u8::MAX).flat_map(|modrm| prefixes.iter().map(move |one| (modrm, one)))
+                {
+                    let mut code = [prefix, &opcode[..], &[modrm]].concat();
+                    code.resize(15, 0x24);
+                    let instruction = decode_x86(bits, &code, 0x1000);
+                    let Some(written) = written_by_common(&instruction) else {
+                        continue;
+                    };
+                    let general = |register: iced_x86::Register| {
+                        let whole = register.full_register();
+                        whole.is_gpr().then_some(whole)
+                    };
+                    let written: BTreeSet<_> = written.into_iter().filter_map(general).collect();
+                    let listed: BTreeSet<_> = (factory.info(&instruction).used_registers().iter())
+                        .filter(|used| is_write(used.access()))
+                        .filter_map(|used| general(used.register()))
+                        .collect();
+                    assert_eq!(written, listed, "{bits} {code:02x?} {instruction}");
+                    agreed.insert(instruction.mnemonic() as u32);
+                }
+            }
+        }
+        // The twelve of two operands, PUSH, POP and every condition of a jump.
+        assert_eq!(agreed.len(), 12 + 2 + 16);
     }
 
     #[test]

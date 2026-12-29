@@ -1335,6 +1335,7 @@ mod tests {
                         text: row.name.to_owned(),
                         file_offset: row.name_file_offset,
                     }),
+                    name_error: None,
                     target_rva: row.rva as u32,
                     target_address: None,
                     target_file_offset: Some(row.target_file_offset),

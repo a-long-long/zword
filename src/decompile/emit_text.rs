@@ -62,7 +62,7 @@ use serde::Serialize;
 
 use crate::ir::{
     BinaryOp, Effect, FunctionIr, LiftStatus, Location, RegisterSlice, Value as IrValue,
-    X86_MEMORY_OPERAND, X86BitCountOp, X86Implicit,
+    X86_MEMORY_OPERAND, X86BitCountOp,
 };
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::Variable;
@@ -749,6 +749,10 @@ struct Printer<'a> {
     /// The readable-declarations layer and a `void` definition: a tail
     /// call prints as `f(...); return;`, as C allows in a `void` function.
     void_tail_calls: bool,
+    /// The 0.2.7 outputs, in a function with a result: the tail calls whose
+    /// callee returns nothing, by block. They print the same way, and the text
+    /// says why this path gives no value.
+    void_tails: Vec<(u32, String)>,
     /// Semantic row 83: the function is a register thunk, and its tail
     /// call says that every register passes through
     /// (`xmm_results::thunk_note`).
@@ -790,6 +794,14 @@ struct Printer<'a> {
     valid_c: bool,
     /// The 0.2.5 outputs (`PassSet::OUTPUTS_025_LATER`).
     outputs_025: bool,
+    /// The 0.2.7 outputs (`PassSet::OUTPUTS_027`).
+    outputs_027: bool,
+    /// The folded 32-bit result printed next is read for its number alone
+    /// (`Printer::number_of`).
+    number_read: Option<VarIx>,
+    /// The statement printed next is the arm of a choice that has to be of
+    /// the choice's 64-bit type (`Printer::unlike_arms`).
+    wide_arm: bool,
     /// Reload a named frame slot from its local even when the result
     /// (but not the slot itself) is a typed pointer.
     frame_pointer_loads: bool,
@@ -1695,7 +1707,8 @@ impl Printer<'_> {
                     .get(usize::from(*var))
                     .is_none_or(|var| var.class == value.class);
                 let text = if whole {
-                    format!("unknown_{name}_{address:x}")
+                    let first = format!("unknown_{name}_{address:x}");
+                    super::dos_results::with_other_causes(first, function, value.origin, *cause)
                 } else {
                     format!("undefined_{name}_bit_{address:x}_{id}")
                 };
@@ -1773,10 +1786,19 @@ impl Printer<'_> {
         right: (ValueId, u8),
     ) {
         let value = self.function.value(id);
+        let numbers = self.converted_sides(id, left.0, right.0, |printer, side| {
+            printer.whole_register(side)
+        });
+        if numbers.0 {
+            self.number_of(left.0);
+        }
         self.operand(line, left.0, left.1);
         line.text.push(' ');
         self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
         line.text.push(' ');
+        if numbers.1 {
+            self.number_of(right.0);
+        }
         self.operand(line, right.0, right.1);
     }
 
@@ -2096,6 +2118,9 @@ impl Printer<'_> {
             {
                 return;
             }
+            if !operation {
+                self.number_of(id);
+            }
             self.print_low(line, id, bits, min, operation);
             return;
         }
@@ -2259,6 +2284,7 @@ impl Printer<'_> {
         if operation {
             self.operation(line, id, min);
         } else {
+            self.number_of(id);
             self.operand(line, id, min);
         }
     }
@@ -3282,7 +3308,9 @@ impl Printer<'_> {
             if !std::mem::replace(&mut self.unknown_seen[id as usize], true) {
                 self.stats.live_unknowns += 1;
             }
-            let name = if divide.remainder {
+            let name = if self.function.dos_program {
+                "__divide_error"
+            } else if divide.remainder {
                 "__unmodeled_mips_remainder"
             } else {
                 "__unmodeled_mips_quotient"
@@ -4779,6 +4807,7 @@ impl Printer<'_> {
         results: &[(ValueId, VarIx)],
         folded: Option<u8>,
     ) {
+        let number = std::mem::take(&mut self.number_read);
         let function = self.function;
         let value = function.value(id);
         let Op::Intrinsic { name, args } = &value.op else {
@@ -4820,8 +4849,13 @@ impl Printer<'_> {
         // C computes exactly prints as the operator; any other intrinsic
         // names its results instead of selecting them from the call.
         let names: Vec<String> = results.iter().map(|&(bind, _)| written(bind)).collect();
+        // Folded into a reader that computes with the whole register. A cast
+        // in front of it reads the number.
+        let whole = self.outputs_027
+            && folded.is_some_and(|min| min != UNARY || !line.text.ends_with("_t)"))
+            && matches!(results, [(bind, var)] if self.bits(*bind) == 64 && number != Some(*var));
         if let [result] = names.as_slice()
-            && (self.exact_x86_effect(line, id, effect, reads, args, result)
+            && (self.exact_x86_effect(line, id, effect, reads, args, result, whole)
                 || (self.exact_division
                     && self.exact_arm_division(
                         line,
@@ -5019,6 +5053,42 @@ impl Printer<'_> {
                     immediate,
                     ..
                 } => op.intrinsic(name, *immediate) + &suffix,
+                // The vector says which service of a DOS program this is.
+                Effect::X86System {
+                    op: crate::ir::X86SystemOp::DosInterrupt { vector, service },
+                } => match service.and_then(crate::mz_services::name) {
+                    Some(name) => format!("__int_{vector:02x}h_{name}{suffix}"),
+                    None => match service {
+                        Some(ah) => format!("__int_{vector:02x}h_ah_{ah:02x}h{suffix}"),
+                        None => format!("__int_{vector:02x}h{suffix}"),
+                    },
+                },
+                Effect::X86System {
+                    op: crate::ir::X86SystemOp::DosExit { vector, service },
+                } => match service.and_then(crate::mz_services::name) {
+                    Some(name) => format!("__int_{vector:02x}h_{name}{suffix}"),
+                    None => format!("__int_{vector:02x}h_exit{suffix}"),
+                },
+                Effect::X86System {
+                    op:
+                        crate::ir::X86SystemOp::DosString {
+                            op,
+                            element_bits,
+                            repeat,
+                            source,
+                        },
+                } => {
+                    let width = if *element_bits == 8 { 'b' } else { 'w' };
+                    let source = match source {
+                        None => "",
+                        Some(crate::ir::DosSegment::Es) => "_es",
+                        Some(crate::ir::DosSegment::Cs) => "_cs",
+                        Some(crate::ir::DosSegment::Ss) => "_ss",
+                        Some(crate::ir::DosSegment::Fs) => "_fs",
+                        Some(crate::ir::DosSegment::Gs) => "_gs",
+                    };
+                    format!("__{}{}{width}{source}{suffix}", repeat.prefix(), op.name())
+                }
                 // FCCMP and FCCMPE (semantic profile bit 69) by their
                 // condition and the flags they give when it fails:
                 // `__aarch64_fccmp_vc_nzcv4_64(...)`.
@@ -5826,9 +5896,10 @@ impl Printer<'_> {
             return;
         }
         // The values of the other families are known.
-        let may = super::left_registers::shown(function, values)
-            .next()
-            .is_none();
+        let may = function.dos_program
+            || super::left_registers::shown(function, values)
+                .next()
+                .is_none();
         let mut names = Vec::with_capacity(left.len());
         for (register, value) in left {
             let mut note = self.line(0);
@@ -6069,9 +6140,10 @@ impl Printer<'_> {
                 self.var_write(&mut line, *var, source.origin, source.basis);
                 line.text.push_str(" = ");
                 let dest = self.var_dest(*var);
+                let min = self.arm_cast(&mut line, Some(*value));
                 match self.held_swap(*value) {
-                    Some(inner) => self.give(&mut line, inner, dest, TERNARY, false),
-                    None => self.give(&mut line, *value, dest, TERNARY, true),
+                    Some(inner) => self.give(&mut line, inner, dest, min, false),
+                    None => self.give(&mut line, *value, dest, min, true),
                 }
                 line.text.push(';');
                 self.push(line);
@@ -6082,7 +6154,8 @@ impl Printer<'_> {
                 self.var_write(&mut line, *var, value.origin, value.basis);
                 line.text.push_str(" = ");
                 let dest = self.var_dest(*var);
-                self.give(&mut line, *source, dest, TERNARY, false);
+                let min = self.arm_cast(&mut line, Some(*source));
+                self.give(&mut line, *source, dest, min, false);
                 line.text.push(';');
                 self.push(line);
             }
@@ -6091,6 +6164,7 @@ impl Printer<'_> {
                 self.declare_at_top(*src);
                 self.var_write(&mut line, *dst, EMPTY_ORIGIN, Basis::Derived);
                 line.text.push_str(" = ");
+                self.arm_cast(&mut line, None);
                 self.named(*src);
                 let name = self.var_name(*src);
                 line.text.push_str(&name);
@@ -6143,6 +6217,12 @@ impl Printer<'_> {
                 let here = returned.and_then(|returned| {
                     let value = emit::returned(function, values)?;
                     (self.tree.var(value) == Some(returned.var())).then(|| returned.source())
+                });
+                // Or the call whose result this line returns: `return f();`.
+                let shown_here = here.or_else(|| {
+                    let var = self.tree.var(emit::returned(function, values)?)?;
+                    let call = self.folded.iter().find(|&&(folded, ..)| folded == var);
+                    call.map(|&(_, _, result)| result)
                 });
                 let left = (!self.void_return && !matches!(self.summary.returns, Returns::Nothing))
                     .then(|| {
@@ -6301,7 +6381,8 @@ impl Printer<'_> {
                 // The explicit-returns layer: the entry value of a return
                 // register that is an argument register of the convention
                 // and that the function lists as no parameter.
-                if let Some((var, joined)) = emit::returned_entry_register(function, values)
+                if let Some((var, joined)) =
+                    emit::returned_entry_register_at(function, values, shown_here)
                     && emit::pair_returned(function, values).is_none()
                     && !self
                         .summary
@@ -6341,7 +6422,9 @@ impl Printer<'_> {
             Terminator::TailCall { site, values, .. } => {
                 // In a `void` function (readable-declarations layer) the
                 // call is a statement and `return;` follows it.
-                let statement = self.void_tail_calls;
+                let ends_in = self.void_tails.iter().find(|(at, _)| *at == block);
+                let ends_in = ends_in.map(|(_, callee)| callee.clone());
+                let statement = self.void_tail_calls || ends_in.is_some();
                 if !statement {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                     line.text.push(' ');
@@ -6395,6 +6478,9 @@ impl Printer<'_> {
                 } else {
                     "; /* tail call */"
                 });
+                if let Some(callee) = ends_in {
+                    let _ = write!(line.text, " /* {callee} returns nothing */");
+                }
                 self.left_for_the_caller(line, values);
             }
             Terminator::IndirectJump {
@@ -6638,6 +6724,15 @@ impl Printer<'_> {
             return None;
         }
         let value = emit::returned(self.function, values)?;
+        // The comment behind the return of a DOS function reads the variable
+        // too (`left_for_the_caller`), so it has to be set.
+        if self.function.dos_program
+            && super::m68k_results::left_at(self.function, values)
+                .iter()
+                .any(|&(_, left)| self.reads(left, var, 0) != 0)
+        {
+            return None;
+        }
         // A floating-point return prints its lane, not the copied value.
         if emit::float_returned(self.function, values).is_some() {
             return None;
@@ -7380,15 +7475,19 @@ impl Printer<'_> {
             return true;
         }
         line.text.push_str(" ? ");
+        let wide = self.unlike_arms(var, yes, no);
         if self.record {
             line.pieces.push(Piece::Arm { then_: true });
         }
+        self.wide_arm = wide.0;
         self.choice_operand(&mut line, indent, then_, yes);
         line.text.push_str(" : ");
         if self.record {
             line.pieces.push(Piece::Arm { then_: false });
         }
+        self.wide_arm = wide.1;
         self.choice_operand(&mut line, indent, else_, no);
+        self.wide_arm = false;
         line.text.push(';');
         self.push(line);
         true
@@ -7495,6 +7594,19 @@ impl Printer<'_> {
             }
             _ => false,
         }
+    }
+
+    /// The cast of an arm [`Self::unlike_arms`] names, in front of the value
+    /// its statement sets. Returns the precedence that value needs.
+    fn arm_cast(&mut self, line: &mut Line, value: Option<ValueId>) -> u8 {
+        if !std::mem::take(&mut self.wide_arm) {
+            return TERNARY;
+        }
+        match value {
+            Some(value) => self.cast(line, value, "uint64_t"),
+            None => line.text.push_str("(uint64_t)"),
+        }
+        UNARY
     }
 
     /// The value the one printed statement of an arm sets, appended to
@@ -9383,7 +9495,9 @@ impl Printer<'_> {
         }
         let mut line = self.line(0);
         // What an integer register holds.
-        let register_type = if self.summary.convention == Some(crate::ir::CallConvention::AvrGcc) {
+        let register_type = if self.function.dos_program
+            || self.summary.convention == Some(crate::ir::CallConvention::AvrGcc)
+        {
             "uint16_t"
         } else if matches!(
             self.summary.convention,
@@ -10920,7 +11034,8 @@ fn emit_with(
         profile.has_guarded_clamps(),
     );
     for switch in switches.values_mut() {
-        switch.read_at_jump = profile.has_outputs_026();
+        // 0.2.6 has it for x86-64 code only.
+        switch.read_at_jump = profile.has_outputs_026() || profile.has_outputs_027();
     }
     // The source-returns layer applies to a frame with the evidence of
     // unoptimized code.
@@ -11017,6 +11132,11 @@ fn emit_with(
     let void_tail_calls = !function.shared_result
         && (void_return.is_some()
             || profile.has_readable_declarations() && matches!(summary.returns, Returns::Nothing));
+    let void_tails = types
+        .filter(|_| profile.has_outputs_027() && !void_tail_calls)
+        .filter(|_| !matches!(summary.returns, Returns::Nothing))
+        .map(|types| super::void_callees::ends(function, &types.void_exits().tails))
+        .unwrap_or_default();
     if profile.has_arm_shared_void_exit()
         && matches!(
             summary.convention,
@@ -11554,6 +11674,7 @@ fn emit_with(
             void_return: void_return.is_some(),
             dropped_return,
             void_tail_calls,
+            void_tails: void_tails.clone(),
             thunk_note: super::xmm_results::thunk_note(profile, ir, summary.convention),
             return_dest: Dest::Other,
             pointer_ok: None,
@@ -11589,6 +11710,9 @@ fn emit_with(
                 .unwrap_or_default(),
             valid_c: profile.has_valid_c(),
             outputs_025: profile.has_outputs_025_later(),
+            outputs_027: profile.has_outputs_027(),
+            number_read: None,
+            wide_arm: false,
             // AArch64 by the graph's architecture; ARM32 SDIV and UDIV, the
             // same effect, under the operand-roles layer.
             exact_division: profile.has_exact_division()

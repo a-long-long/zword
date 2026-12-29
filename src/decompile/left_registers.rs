@@ -1005,7 +1005,9 @@ pub(crate) fn settle(
 }
 
 /// The values of this layer that a return or a jump out of the function names.
-/// Those of the 68000 family are `m68k_results`'.
+/// Those of the 68000 family are `m68k_results`'. Those of DOS programs
+/// (`dos_results`) are among them: what the text names is printed there, so
+/// it must not be read again behind a store.
 pub(crate) fn shown<'a>(
     function: &'a Function,
     values: &'a [(RetLoc, ValueId)],

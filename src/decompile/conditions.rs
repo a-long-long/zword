@@ -156,10 +156,11 @@ pub fn x86_recipe(rule: FlagRule, cc: X86Cc) -> Option<Form> {
             P | Np => return None,
         },
         // SF, ZF, AF and PF are undefined after IMUL.
-        FlagRule::X86SignedMultiply => match cc {
+        FlagRule::X86SignedMultiply | FlagRule::X86UnsignedMultiply => match cc {
             O | No | B | Ae => return None,
             _ => Undefined,
         },
+        FlagRule::X86Undefined => Undefined,
         FlagRule::X86Rotate => match cc {
             E | Ne | S | Ns | P | Np => Previous,
             _ => return None,
@@ -428,9 +429,11 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
         (FlagRule::X86Increment | FlagRule::X86Decrement, Flag::Carry) => Previous,
         (FlagRule::X86Logic, Flag::Carry | Flag::Overflow) => Constant(false),
         (FlagRule::X86Logic, Flag::Adjust) => Undefined,
-        (FlagRule::X86SignedMultiply, Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust) => {
-            Undefined
-        }
+        (
+            FlagRule::X86SignedMultiply | FlagRule::X86UnsignedMultiply,
+            Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust,
+        ) => Undefined,
+        (FlagRule::X86Undefined, _) => Undefined,
         (FlagRule::X86Rotate, Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust) => Previous,
         (FlagRule::X86StoreAh, Flag::Overflow) => Previous,
         (

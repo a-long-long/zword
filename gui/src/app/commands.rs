@@ -59,6 +59,7 @@ impl ZwordApp {
             ..Default::default()
         };
         state.interop_busy = super::interop::busy(ctx);
+        state.saving = super::interop::saving(ctx);
         if let Some(tab) = self.tabs.get(self.active) {
             tab.fill_menu_state(&mut state);
             state.code_keys = tab.find_pane().is_some();
@@ -133,6 +134,7 @@ impl ZwordApp {
             Command::Settings => self.show_settings = true,
             Command::Quit => self.request_quit(ctx),
             Command::Open => self.pick_files(),
+            Command::OpenFirmware => self.pick_firmware(ctx),
             Command::OpenRecent(index) => {
                 if let Some(path) = self.settings.recent.get(index).cloned() {
                     self.open(PathBuf::from(path));
@@ -254,7 +256,10 @@ impl ZwordApp {
                 // Listed from the first frame the palette shows.
                 self.feed_palette();
             }
-            Command::ImportInterop
+            Command::CancelSave => self.cancel_save(ctx),
+            Command::SavePseudocode
+            | Command::SaveAllPseudocode
+            | Command::ImportInterop
             | Command::ImportAnnotations
             | Command::LoadDebugInfo
             | Command::ExportAnnotations

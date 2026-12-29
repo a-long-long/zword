@@ -317,17 +317,53 @@ thread_local! {
     static CACHE: RefCell<SummaryCache> = RefCell::new(SummaryCache::default());
 }
 
-/// The callee summaries of one image that took in every callee below, for all
-/// its threads: as good at any depth from that many levels on.
+/// The callee summaries of one image, for all its threads.
 #[derive(Default)]
-pub(crate) struct Summaries(std::sync::Mutex<HashMap<WholeKey, (CalleeStack, u32)>>);
+pub(crate) struct Summaries {
+    /// Those that took in every callee below: as good at any depth from that
+    /// many levels on.
+    whole: std::sync::Mutex<HashMap<WholeKey, (CalleeStack, u32)>>,
+    /// Those that stopped at their depth, each for that depth alone.
+    cut: std::sync::RwLock<HashMap<SummaryKey, CalleeStack>>,
+}
 
 /// A [`SummaryKey`] without the depth.
 type WholeKey = (u64, AnalysisProfile, bool);
 
+/// What a summary holds for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Any depth from this many levels of callees below the function on: these
+    /// were all it has.
+    Whole(u32),
+    /// The depth it was read to, where the reading stopped.
+    Cut,
+    /// This thread alone: a failed read or a cancellation cut it, or one of a
+    /// callee, short.
+    Alone,
+}
+
+impl Reach {
+    /// What the summary of a caller holds for that has taken in one of a direct
+    /// callee.
+    fn with_callee(self, below: Self) -> Self {
+        match (self, below) {
+            (Self::Alone, _) | (_, Self::Alone) => Self::Alone,
+            (Self::Cut, _) | (_, Self::Cut) => Self::Cut,
+            (Self::Whole(own), Self::Whole(below)) => Self::Whole(own.max(below + 1)),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many bodies this thread has summarized.
+    static SUMMARIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Summaries {
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<WholeKey, (CalleeStack, u32)>> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+        self.whole.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn get(
@@ -345,6 +381,16 @@ impl Summaries {
     fn keep(&self, key: WholeKey, summary: &CalleeStack, levels: u32) {
         let mut held = self.held();
         crate::decompile::id_hash::keep(&mut held, MAX_CACHED, key, (summary.clone(), levels));
+    }
+
+    fn get_cut(&self, key: &SummaryKey) -> Option<CalleeStack> {
+        let held = self.cut.read().unwrap_or_else(|error| error.into_inner());
+        held.get(key).cloned()
+    }
+
+    fn keep_cut(&self, key: SummaryKey, summary: &CalleeStack) {
+        let mut held = self.cut.write().unwrap_or_else(|error| error.into_inner());
+        crate::decompile::id_hash::keep(&mut held, MAX_CACHED, key, summary.clone());
     }
 }
 
@@ -764,24 +810,25 @@ fn summarize(image: &Image, target: u64, depth: u32, profile: AnalysisProfile) -
     summarize_levels(image, target, depth, profile).0
 }
 
-/// [`summarize`], with the levels of callees below the function that its
-/// summary took, where these were all it has: any deeper reading says the
-/// same. `None` where the reading stopped at `depth`.
+/// [`summarize`], with what the summary holds for.
 fn summarize_levels(
     image: &Image,
     target: u64,
     depth: u32,
     profile: AnalysisProfile,
-) -> (CalleeStack, Option<u32>) {
+) -> (CalleeStack, Reach) {
     let key = image.pe32_evidence_id();
     // A thread can alternate between saved v128, v187 and v188 plans and a
     // new sweep, which alone follows the jump tables of a callee.
     let tables = i386_table_scope::active();
     let shared = image.pe32_summaries();
     if let Some((summary, levels)) = shared.get(target, depth, profile, tables) {
-        return (summary, Some(levels));
+        return (summary, Reach::Whole(levels));
     }
     let cache_key = (target, depth, profile, tables);
+    if let Some(summary) = shared.get_cut(&cache_key) {
+        return (summary, Reach::Cut);
+    }
     let cached = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.image != key {
@@ -792,7 +839,7 @@ fn summarize_levels(
         cache.summaries.get(&cache_key).cloned()
     });
     if let Some(summary) = cached {
-        return (summary, None);
+        return (summary, Reach::Alone);
     }
     // A summary in progress answers as unknown to a recursive call.
     CACHE.with(|cache| {
@@ -804,15 +851,20 @@ fn summarize_levels(
             },
         );
     });
-    let (summary, levels) = summarize_uncached(image, target, depth, profile);
+    let (summary, mut reach) = summarize_uncached(image, target, depth, profile);
     // What a failed read or a cancellation cut short is this thread's alone.
-    let shares = levels
-        .filter(|_| image.capture_failure().is_none() && !crate::decompile::cancel::requested());
+    if image.capture_failure().is_some() || crate::decompile::cancel::requested() {
+        reach = Reach::Alone;
+    }
+    match reach {
+        Reach::Whole(levels) => shared.keep((target, profile, tables), &summary, levels),
+        Reach::Cut => shared.keep_cut(cache_key, &summary),
+        Reach::Alone => {}
+    }
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(levels) = shares {
+        if reach != Reach::Alone {
             cache.summaries.remove(&cache_key);
-            shared.keep((target, profile, tables), &summary, levels);
             return;
         }
         crate::decompile::id_hash::keep(
@@ -822,7 +874,7 @@ fn summarize_levels(
             summary.clone(),
         );
     });
-    (summary, shares)
+    (summary, reach)
 }
 
 fn summarize_uncached(
@@ -830,8 +882,10 @@ fn summarize_uncached(
     target: u64,
     depth: u32,
     profile: AnalysisProfile,
-) -> (CalleeStack, Option<u32>) {
-    let alone = |summary: CalleeStack| (summary, Some(0));
+) -> (CalleeStack, Reach) {
+    #[cfg(test)]
+    SUMMARIZED.with(|count| count.set(count.get() + 1));
+    let alone = |summary: CalleeStack| (summary, Reach::Whole(0));
     if image
         .read_code(target, PROBE.len())
         .is_ok_and(|bytes| is_stack_probe(&bytes))
@@ -888,20 +942,20 @@ fn summarize_uncached(
         import_evidence(&imports?.get(&slot)?).ok()
     };
     let mut nested: HashMap<u64, CalleeStack> = HashMap::new();
-    let mut levels = Some(0);
+    let mut reach = Reach::Whole(0);
     let mut nested_of = |address: u64| -> CalleeStack {
         nested
             .entry(address)
             .or_insert_with(|| {
                 if depth == 0 {
-                    levels = None;
+                    reach = reach.with_callee(Reach::Cut);
                     return CalleeStack {
                         pops: Err("depth".to_owned()),
                         ..CalleeStack::default()
                     };
                 }
                 let (summary, below) = summarize_levels(image, address, depth - 1, profile);
-                levels = levels.zip(below).map(|(own, below)| own.max(below + 1));
+                reach = reach.with_callee(below);
                 summary
             })
             .clone()
@@ -954,7 +1008,7 @@ fn summarize_uncached(
         summary.leaves = results.leaves;
         summary.taken = taken;
     }
-    (summary, levels)
+    (summary, reach)
 }
 
 /// The bytes of a graph that is one block, entered at its start, with no

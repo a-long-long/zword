@@ -42,6 +42,13 @@ const MAX_STEPS: usize = 4096;
 /// none can reach the return. Most functions end that search after a few
 /// instructions; the others of the function are not decoded.
 pub(super) fn makes_a_result(ir: &FunctionIr) -> bool {
+    makes(ir, RAX | XMM0, None)
+}
+
+/// [`makes_a_result`] for the registers of `wanted` alone. With `returns`, only a
+/// value that reaches a return at one of these addresses counts, and a copy also
+/// where a loop comes back to it and makes it anew: `last = p; p = p->next`.
+pub(super) fn makes(ir: &FunctionIr, wanted: u8, returns: Option<&[u64]>) -> bool {
     let code = Code::new(ir);
     let mut factory = InstructionInfoFactory::new();
     let mut steps = 0;
@@ -51,8 +58,9 @@ pub(super) fn makes_a_result(ir: &FunctionIr) -> bool {
         if block.successors.is_empty()
             && let Some(last) = block.instructions.last().and_then(decoded)
             && last.flow_control() == FlowControl::Return
+            && returns.is_none_or(|returns| returns.contains(&last.ip()))
         {
-            work.push((index, RAX | XMM0));
+            work.push((index, wanted));
         }
     }
     let mut before: Option<Vec<(u64, usize)>> = None;
@@ -83,7 +91,14 @@ pub(super) fn makes_a_result(ir: &FunctionIr) -> bool {
                 && result & live != 0
                 && !clears_registers(&code, &instruction)
                 && !(result == XMM0 && is_block_load(&instruction))
-                && only_returned(&mut factory, &code, &instruction, result, &mut steps)
+                && only_returned(
+                    &mut factory,
+                    &code,
+                    &instruction,
+                    result,
+                    returns.is_some(),
+                    &mut steps,
+                )
             {
                 return true;
             }
@@ -127,7 +142,7 @@ pub(super) fn makes_a_result_tried(ir: &FunctionIr) -> bool {
         value_made(&mut factory, &instruction).is_some_and(|result| {
             !clears_registers(&code, &instruction)
                 && !(result == XMM0 && is_block_load(&instruction))
-                && only_returned(&mut factory, &code, &instruction, result, &mut 0)
+                && only_returned(&mut factory, &code, &instruction, result, false, &mut 0)
         })
     })
 }
@@ -280,6 +295,7 @@ fn only_returned(
     code: &Code,
     instruction: &Instruction,
     result: u8,
+    rounds: bool,
     steps: &mut usize,
 ) -> bool {
     let copy =
@@ -334,7 +350,7 @@ fn only_returned(
         }
         match passes(factory, next, result) {
             None => return false,
-            Some(0) if copy => return false,
+            Some(0) if copy && !(rounds && next.ip() == instruction.ip()) => return false,
             Some(0) => continue,
             Some(_) => {}
         }

@@ -30,7 +30,10 @@ const MAX_HEADER_INFOS: u32 = 1 << 16;
 const MAX_METHODS_PER_LIST: u32 = 1 << 16;
 const MAX_CLASSES: u64 = 1 << 18;
 const SMALL_METHOD_LIST: u32 = 0x8000_0000;
-const DIRECT_SELECTORS: u32 = 0x4000_0000;
+/// Either flag: a list whose types count from the selector base has its names
+/// counted from there too.
+const DIRECT_SELECTORS: u32 =
+    crate::objc::METHOD_LIST_DIRECT_SELECTORS | crate::objc::METHOD_LIST_DIRECT_TYPES;
 /// The low bits of `class_t::bits` are flags; the data pointer is above them.
 const CLASS_DATA_MASK: u64 = 0x0000_7fff_ffff_fff8;
 /// Pointer bits that address memory: strings and code are not 8-aligned,
@@ -837,30 +840,44 @@ fn method_names_from(
     Ok((names, reason))
 }
 
-/// Class names of one image's class list, bounded.
+/// Address of a class and its name, if it can be read.
+pub type ClassName = (u64, Option<String>);
+
+/// Class names of one image's class list, bounded, and the number of its
+/// classes.
 pub fn class_names(
     files: &DyldFiles,
     layout: &ImageLayout,
+    offset: usize,
     limit: usize,
-) -> Result<Vec<(u64, Option<String>)>> {
+) -> Result<(Vec<ClassName>, usize)> {
     let word = if layout.is_64 { 8 } else { 4 };
     let reads = CacheReads::new(files);
+    // As in `selector_references`: the total is arithmetic on declared sizes.
+    let mut total = 0u64;
+    let mut skip = offset as u64;
     let mut out = Vec::new();
     for section in layout
         .sections
         .iter()
         .filter(|s| s.name == "__objc_classlist")
     {
-        for index in 0..section.size / word {
-            if out.len() >= limit {
-                return Ok(out);
-            }
-            let class = reads.pointer(section.address + index * word)?;
+        let count = section.size / word;
+        total = total.saturating_add(count);
+        let first = skip.min(count);
+        skip -= first;
+        let wanted = (limit - out.len()) as u64;
+        for index in first..first.saturating_add(wanted).min(count) {
+            let slot = index
+                .checked_mul(word)
+                .and_then(|offset| section.address.checked_add(offset))
+                .context("class list address overflows")?;
+            let class = reads.pointer(slot)?;
             out.push((
                 class,
                 class_name(&reads, class, layout.is_64).ok().flatten(),
             ));
         }
     }
-    Ok(out)
+    Ok((out, usize::try_from(total).unwrap_or(usize::MAX)))
 }

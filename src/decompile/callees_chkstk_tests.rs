@@ -406,10 +406,11 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     let prior = pipeline::Context::for_profile(profile::before_ssa_provenance());
     let verified = pipeline::run_with(&saved_x12, &prior, &Imports);
     assert!(!verified.profile.has_ssa_provenance());
-    // Bit 60 stands over the graph's profile whichever layers lie below it.
+    // Bits 60 and 88 stand over the graph's profile whichever layers lie below
+    // them.
     assert_eq!(
         *current_output.profile,
-        profile::with_outputs_025(verified.profile)
+        profile::with_outputs_027(profile::with_outputs_025(verified.profile))
     );
     let earlier = pipeline::run_with(&saved_x12, &prior, &NoCallees);
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
@@ -436,12 +437,16 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     );
     assert_eq!(
         *unverified.profile,
-        profile::with_outputs_025(before.profile)
+        profile::with_outputs_027(profile::with_outputs_025(before.profile))
     );
     profile::assert_status_layer(earlier.profile, before.profile);
+    // `mov x0, x12` behind a call that may have changed X12: the text returned
+    // nothing until 0.2.7, and did not say that a value is missing.
     assert_eq!(
         unverified.decompilation.text(),
-        previous.decompilation.text()
+        (previous.decompilation.text())
+            .replace("void sub_", "uint64_t sub_")
+            .replace("\n}", "\n    return unknown_x12_10000101c;\n}")
     );
     assert_eq!(
         profile::without_arm32_tail_entries(previous.profile),

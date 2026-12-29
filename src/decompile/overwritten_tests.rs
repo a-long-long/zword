@@ -87,10 +87,12 @@ fn stores(text: &str, value: u32) -> usize {
 /// The bits of the later output generations that `graph` selects.
 fn outputs(graph: &FunctionGraph) -> u128 {
     let outputs = profile::OUTPUTS_025_PROFILE_OFFSET;
-    if graph.architecture == "x86_64" {
-        outputs | profile::OUTPUTS_026_PROFILE_OFFSET
-    } else {
-        outputs
+    let latest = outputs | profile::OUTPUTS_027_PROFILE_OFFSET;
+    match (graph.format.as_str(), graph.architecture.as_str()) {
+        (_, "x86_64") => latest | profile::OUTPUTS_026_PROFILE_OFFSET,
+        (_, "aarch64" | "m68k_gcc") | ("pe", "i386") => latest,
+        ("elf", "arm" | "i386" | "mips32" | "riscv64") => latest,
+        _ => outputs,
     }
 }
 
@@ -436,7 +438,7 @@ fn arm32_prints_both_writes_through_a_pointer_and_one_of_a_slot() {
         let (old, before) = shown(&graph, profile::before_outputs_025());
         let (text, id) = shown(&graph, profile::current());
         assert_eq!(text, old, "{format}");
-        assert_eq!(id, before | profile::OUTPUTS_025_PROFILE_OFFSET, "{format}");
+        assert_eq!(id, before | outputs(&graph), "{format}");
         assert!(text.contains(NOTE), "{format}: {text}");
         assert_eq!(stores(&text, 1), 0, "{format}: {text}");
     }
@@ -566,7 +568,7 @@ fn thumb_code_lifts_as_before() {
     let new = profile::for_graph(profile::current(), &graph);
     assert!(new.has_shown_stores() && new.has_arm32_predicated_effects());
     assert!(!old.has_shown_stores() && !old.has_arm32_predicated_effects());
-    assert_eq!(new.id, old.id | profile::OUTPUTS_025_PROFILE_OFFSET);
+    assert_eq!(new.id, old.id | outputs(&graph));
     assert_eq!(
         serde_json::to_string(&lift_function_for_profile(&graph, new)).unwrap(),
         serde_json::to_string(&lift_function_for_profile(&graph, old)).unwrap()

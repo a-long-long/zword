@@ -103,6 +103,7 @@ fn compare(old: &Run, new: &Run, demoted: bool) -> Result<()> {
             PREVIOUS
                 | STATUS_BIT
                 | (1 << 60)
+                | (1 << 88)
                 | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
@@ -114,6 +115,7 @@ fn compare(old: &Run, new: &Run, demoted: bool) -> Result<()> {
                 | (1 << 106)
                 | (1 << 107)
                 | (1 << 108)
+                | (1 << 109)
         );
         assert_eq!(expected.status, SsaStatus::Complete);
         assert_eq!(before.ssa.status(), SsaStatus::Partial);
@@ -133,10 +135,11 @@ fn compare_elf(graph: &FunctionGraph, old: &Run, fresh: &Run, demoted: bool) -> 
     );
     compare(old, &status, demoted)?;
     let (before, after) = (&status.output, &fresh.output);
-    // Bits 60, 89, 93, 94, 96, 98 and 106 to 108 all select these graphs.
+    // Bits 60, 88, 89, 93, 94, 96, 98 and 106 to 108 all select these graphs.
     assert_eq!(
         before.profile.id ^ after.profile.id,
         (1 << 60)
+            | (1 << 88)
             | (1 << 89)
             | (1 << 93)
             | (1 << 94)

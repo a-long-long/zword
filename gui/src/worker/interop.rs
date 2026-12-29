@@ -6,7 +6,6 @@
 //! reads its reply into a [`Report`]. [`export`] pages an export and writes
 //! it to the chosen file. Both run on a [`crate::remote::Remote`] thread.
 
-use std::io::Write as _;
 use std::path::Path;
 
 use super::{Worker, check_next_offset};
@@ -159,6 +158,16 @@ pub fn export(
 /// Write `bytes` to `destination` whole or not at all: a new file beside it,
 /// then renamed over it.
 fn write_file(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_from(destination, &mut { bytes }, &|| true)
+}
+
+/// Write all of `from` to `destination` as [`write_file`] does, unless the
+/// request was cancelled (`current` is false) before the file is in place.
+pub(super) fn write_from(
+    destination: &Path,
+    from: &mut dyn std::io::Read,
+    current: &dyn Fn() -> bool,
+) -> std::io::Result<()> {
     let folder = destination
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
@@ -172,8 +181,11 @@ fn write_file(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
     let mut file = builder.tempfile_in(folder)?;
-    file.write_all(bytes)?;
+    std::io::copy(from, &mut file)?;
     file.as_file().sync_all()?;
+    if !current() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     file.persist(destination).map_err(|error| error.error)?;
     Ok(())
 }

@@ -28,8 +28,11 @@ pub use super::abi::{DataModel, DeclaredConvention};
 mod digest;
 #[rustfmt::skip]
 mod libc;
+mod runtime_void;
 #[rustfmt::skip]
 mod win32;
+
+pub(crate) use runtime_void::returns_nothing;
 
 pub use digest::{PROTO_DB_DIGEST, PROTO_DB_ROWS, PROTO_DB_SOURCES};
 
@@ -373,14 +376,19 @@ impl Table {
     }
 
     fn string(&self, offset: u32) -> &'static str {
+        std::str::from_utf8(self.name_bytes(offset)).unwrap_or("")
+    }
+
+    /// The bytes of [`string`](Self::string), for a search among names, which
+    /// need not be checked to be text (a test checks that all are).
+    fn name_bytes(&self, offset: u32) -> &'static [u8] {
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
         let Some(len) = self.pool.get(start) else {
-            return "";
+            return b"";
         };
-        self.pool
+        (self.pool)
             .get(start + 1..start + 1 + usize::from(*len))
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .unwrap_or("")
+            .unwrap_or_default()
     }
 
     fn find(&'static self, symbol: &str) -> Option<Prototype> {
@@ -389,7 +397,7 @@ impl Table {
         }
         let rows = self.rows;
         let index = rows
-            .binary_search_by(|row| self.string(row.name).as_bytes().cmp(symbol.as_bytes()))
+            .binary_search_by(|row| self.name_bytes(row.name).cmp(symbol.as_bytes()))
             .ok()?;
         Some(Prototype {
             table: self,
@@ -399,7 +407,7 @@ impl Table {
 
     fn library_index(&self, key: &str) -> Option<usize> {
         self.libs
-            .binary_search_by(|offset| self.string(*offset).as_bytes().cmp(key.as_bytes()))
+            .binary_search_by(|offset| self.name_bytes(*offset).cmp(key.as_bytes()))
             .ok()
     }
 

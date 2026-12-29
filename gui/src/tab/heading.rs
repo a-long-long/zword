@@ -211,6 +211,7 @@ impl Tab {
                 .as_ref()
                 .is_none_or(|(for_id, _)| *for_id != id)
                 && !binary.loading
+                && self.firmware.is_none()
             {
                 self.image_line = Some((id.clone(), Err(String::new())));
                 let request = id.clone();
@@ -237,6 +238,10 @@ impl Tab {
         }
         let binary = self.state.binary.as_ref().expect("checked above");
         let format = match self.image_line.as_ref().map(|(_, result)| result) {
+            // The image declares nothing: say what it was opened as.
+            _ if self.firmware.is_some() => {
+                Row::new("Format", "Raw firmware image").tip("Opened with Open Firmware Image…")
+            }
             Some(Ok(line)) => Row::new("Format", line.clone()).tip("Observed by the engine"),
             Some(Err(error)) if !error.is_empty() => {
                 let error = text::error_text(error);
@@ -250,6 +255,11 @@ impl Tab {
             _ => Row::new("Format", "—").tone(Tone::Muted),
         };
         rows.push(format);
+        if let Some(choice) = &self.firmware {
+            rows.push(Row::new("Opened as", choice.describe()).tip(
+                "Chosen when the image was opened, or inferred. The image does not declare it.",
+            ));
+        }
         if !self.session.attached
             && let Ok(meta) = std::fs::metadata(&binary.path)
             && meta.is_file()
@@ -606,6 +616,9 @@ impl Tab {
             .filter(|(for_path, _)| Some(for_path) == path.as_ref())
             .map(|(_, bytes)| bytes);
         let file = self.label();
+        let firmware = path.is_some()
+            && bytes_disabled.is_none()
+            && (self.firmware.is_some() || crate::mcp::firmware::unknown_format(raw));
         let action = file_summary::failure(
             ui,
             &file_summary::Failure {
@@ -613,6 +626,7 @@ impl Tab {
                 raw,
                 bytes,
                 bytes_disabled,
+                firmware,
             },
         );
         match action {
@@ -627,6 +641,7 @@ impl Tab {
                 }
             }
             Some(FailureAction::HideBytes) => self.heading.bytes = None,
+            Some(FailureAction::OpenFirmware) => self.ask_firmware = true,
             Some(FailureAction::ShowLog) => self.request(ui.ctx(), Command::ShowLog),
             Some(FailureAction::CloseTab) => self.request(ui.ctx(), Command::CloseTab),
             None => {}
@@ -886,6 +901,23 @@ mod tests {
         assert_eq!(format_name("macho"), "Mach-O");
         assert_eq!(format_name("elf"), "ELF");
         assert_eq!(format_name("Something new"), "Something new");
+    }
+
+    #[test]
+    fn a_firmware_view_says_what_it_was_opened_as() {
+        let ctx = egui::Context::default();
+        let mut tab = Tab::new(&ctx, crate::app::LaunchOptions::default());
+        tab.state.begin_open("/images/flash.bin".into(), 1);
+        let binary = tab.state.binary.as_mut().unwrap();
+        binary.loading = false;
+        binary.binary_id = Some("b".repeat(64));
+        tab.firmware = Some(crate::mcp::firmware::Choice::typed(Some("arm"), "8000", ""));
+        let rows = tab.file_summary_rows(&ctx);
+        let value = |label: &str| &rows.iter().find(|row| row.label == label).unwrap().value;
+        assert_eq!(value("Format"), "Raw firmware image");
+        assert_eq!(value("Opened as"), "arm, load base 0x8000");
+        // The engine is not asked for a format the image does not have.
+        assert!(!tab.image_remote.pending());
     }
 
     #[test]

@@ -1148,7 +1148,16 @@ fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<Pa
         #[cfg(windows)]
         {
             store::trust::admit_local_cached_directory(root, &directory)?;
-            store::trust::admit_local_cached_directory(root, &directory.join("log"))?;
+            // Another process may be creating the set, and makes the log after
+            // the directory. Nothing was published then. A snapshot is made
+            // from a log, so one without a log is no new set.
+            let log = directory.join("log");
+            if fs::symlink_metadata(&log).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                && !has_snapshot(&directory)?
+            {
+                return Ok(None);
+            }
+            store::trust::admit_local_cached_directory(root, &log)?;
         }
         #[cfg(target_os = "macos")]
         let directory = admitted_set_directory(directory)?;
@@ -1774,6 +1783,18 @@ fn read_snapshot(directory: &Path, binary_id: &str, revision: u64) -> Result<Ann
     );
     set.revision = revision;
     Ok(set)
+}
+
+/// Whether `directory` holds anything named like a snapshot.
+#[cfg(windows)]
+fn has_snapshot(directory: &Path) -> Result<bool> {
+    for entry in fs::read_dir(directory).context("opening the annotation set")? {
+        let name = entry.context("opening the annotation set")?.file_name();
+        if name.to_string_lossy().starts_with("snapshot-") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Snapshot revisions present, newest first.
@@ -3101,6 +3122,47 @@ mod private_windows_output_tests {
                 .is_some(),
             "unexpected error: {error:#}"
         );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_set_that_is_being_created_is_empty() -> Result<()> {
+        let (root, binary_id, directory) = set("windows-annotation-log-not-made")?;
+        fs::remove_dir(directory.join("log"))?;
+        assert!(set_directory(&root, &binary_id, false)?.is_none());
+        assert_eq!(load(&root, &binary_id)?.revision(), 0);
+        assert!(read_revision(&root, &binary_id, 1)?.is_none());
+        // The writer goes on, and what it publishes is read.
+        seed_revision(&root, &binary_id)?;
+        assert_eq!(load(&root, &binary_id)?.revision(), 1);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_set_that_lost_its_log_is_refused() -> Result<()> {
+        let refused = |root: &Path, binary_id: &str| -> Result<()> {
+            let error = load(root, binary_id).unwrap_err();
+            ensure!(
+                error
+                    .downcast_ref::<store::trust::UnsafeLocalCache>()
+                    .is_some(),
+                "unexpected error: {error:#}"
+            );
+            Ok(())
+        };
+        // A snapshot says that there was one.
+        let (root, binary_id, directory) = set("windows-annotation-log-gone")?;
+        fs::remove_dir(directory.join("log"))?;
+        fs::write(snapshot_path(&directory, 64), b"fixture")?;
+        refused(&root, &binary_id)?;
+        fs::remove_dir_all(root)?;
+        // A directory that others can write to says nothing of what is absent.
+        let (root, binary_id, directory) = set("windows-public-annotation-no-log")?;
+        fs::remove_dir(directory.join("log"))?;
+        grant_world_read(&directory)?;
+        refused(&root, &binary_id)?;
         fs::remove_dir_all(root)?;
         Ok(())
     }

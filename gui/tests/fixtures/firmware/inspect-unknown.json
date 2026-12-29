@@ -1,0 +1,12 @@
+{
+ "input_binary_id": "d210be064f3b145b127c210030f990e5a8171aab190488b15b0ba2cf2da4ed03",
+ "input_size": 696,
+ "note": "The payload matches no supported firmware format.",
+ "origin": {
+  "container": "raw",
+  "transform": "none"
+ },
+ "payload_kind": "unknown",
+ "payload_size": 696,
+ "status": "unsupported"
+}

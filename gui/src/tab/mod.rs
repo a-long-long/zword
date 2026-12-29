@@ -43,6 +43,7 @@ mod inspector;
 mod lifecycle;
 mod nav;
 mod panes;
+mod save;
 mod select;
 mod session;
 mod split;
@@ -209,6 +210,11 @@ pub struct Tab {
     /// An agent session tab restored at launch: it attaches when shown.
     pub(crate) waiting_session: Option<WaitingSession>,
     pub(crate) meta: crate::tabset::TabMeta,
+    /// Open the file as this view of a raw firmware image.
+    pub(crate) firmware: Option<crate::mcp::firmware::Choice>,
+    /// The user asked to open the file, which failed to open, as a raw
+    /// firmware image: the app shows the dialog.
+    pub(crate) ask_firmware: bool,
     /// The user chose to open a changed file anyway: the app reopens it.
     pub(crate) reopen: Option<PathBuf>,
     /// New settings were applied: restart this tab's server (with its
@@ -284,6 +290,8 @@ impl Tab {
             dormant: None,
             waiting_session: None,
             meta: Default::default(),
+            firmware: None,
+            ask_firmware: false,
             reopen: None,
             restart: false,
             shown_at: std::time::Instant::now(),
@@ -754,7 +762,6 @@ fn next_tab_uid() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
 pub(crate) fn hex_digest(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }

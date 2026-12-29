@@ -1397,7 +1397,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
         let name = path.rsplit('/').next().unwrap();
         assert!(
             name == "function-index-v6.zwi"
-                || name == "quick-references-v4.zwi"
+                || name == "quick-references-v5.zwi"
                 || (name.starts_with("strings-") && name.ends_with(".bin"))
                 || path.starts_with("path-cache/")
                 || (path.contains("/classes/v1/") && !path.contains("/classes/v1/tmp/")),
@@ -1436,7 +1436,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
     let other = cold.store("store-again");
     ok(&other, &["prepare", &cold.path, "--wait"]);
     let repeated = tree_digests(&other);
-    for name in ["function-index-v6.zwi", "quick-references-v4.zwi"] {
+    for name in ["function-index-v6.zwi", "quick-references-v5.zwi"] {
         let find = |tree: &std::collections::BTreeMap<String, String>| {
             tree.iter()
                 .find(|(path, _)| path.ends_with(name))
@@ -2149,6 +2149,35 @@ fn apple_firmware_accepts_a_call_that_leaves_out_every_optional_field() {
             "{operation}: the default limit is 50"
         );
     }
+}
+
+/// `apple_firmware` takes the code ranges of a raw image as the command line
+/// does.
+#[test]
+fn apple_firmware_takes_the_code_ranges_of_a_raw_image() {
+    let scratch = fixtures::Scratch::new("onecall-code-ranges");
+    let import_root = scratch.0.join("inputs");
+    std::fs::create_dir_all(&import_root).unwrap();
+    let image = include_bytes!("fixtures/raw_arm32/thumb.bin");
+    std::fs::write(import_root.join("thumb.bin"), image).unwrap();
+    let mut server = Server::start(&scratch.0.join("store"), &import_root, &[]);
+    let imported = text_payload(&server.call("import_artifact", json!({"path": "thumb.bin"})));
+    let mut select = |code: &[&str]| {
+        server.call(
+            "apple_firmware",
+            json!({
+                "operation": "select",
+                "binary_id": imported["binary_id"],
+                "arch": "arm",
+                "base": "0x20040000",
+                "code": code,
+            }),
+        )
+    };
+    let stated = text_payload(&select(&["0x20040000:0x20040318"]));
+    assert_eq!(stated["view"]["layout_state"], "user_supplied", "{stated}");
+    let refused = select(&["0x20040000:0x20050000"]).to_string();
+    assert!(refused.contains("outside the image"), "{refused}");
 }
 
 /// The text of a tool result's single JSON block.

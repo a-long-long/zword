@@ -166,6 +166,7 @@ fn supplement(key: &str, license: &str) -> Result<&'static str> {
             | "egui-winit@0.38.0"
             | "egui_extras@0.38.0"
             | "egui_glow@0.38.0"
+            | "egui_system_font_provider@0.38.0"
             | "emath@0.38.0"
             | "enum-map@3.1.0"
             | "enum-map-derive@1.0.1"

@@ -254,30 +254,27 @@ impl Printer<'_> {
         m: u16,
         top: bool,
     ) -> bool {
-        if !self.cast_types || !self.readable_text {
+        let Some((extended, from)) = self.given_idiom(id, m, top) else {
             return false;
+        };
+        self.sign_extension_text(line, id, extended, from, false);
+        true
+    }
+
+    /// The value [`Self::given_sign_extension`] prints for `id`, with the
+    /// width it is extended from.
+    pub(super) fn given_idiom(&self, id: ValueId, m: u16, top: bool) -> Option<(ValueId, u16)> {
+        if !self.cast_types || !self.readable_text {
+            return None;
         }
         let in_place =
             top || (self.tree.var(id).is_none() && !self.function.value(id).op.is_leaf());
-        if !in_place || self.bits(id) < m {
-            return false;
-        }
-        if self.frame_address(id) {
-            return false;
+        if !in_place || self.bits(id) < m || self.frame_address(id) {
+            return None;
         }
         let tree = self.tree;
-        let Some((extended, from)) =
-            super::super::readable_text::sign_extension(self.function, id, |v| {
-                tree.var(v).is_some()
-            })
-        else {
-            return false;
-        };
-        if from >= m {
-            return false;
-        }
-        self.sign_extension_text(line, id, extended, from, false);
-        true
+        super::super::readable_text::sign_extension(self.function, id, |v| tree.var(v).is_some())
+            .filter(|&(_, from)| from < m)
     }
 
     /// `(uintN_t)(intM_t)x` for the readable sign-extension idiom `id` of

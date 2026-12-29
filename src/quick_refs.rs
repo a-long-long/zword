@@ -13,7 +13,14 @@
 //!   position independent;
 //! - AArch64 `adr`, literal loads, and `adrp` paired with `add` or a load;
 //! - `adr` and the addresses in literal pools of Game Boy Advance code;
+//! - the addresses other ARM32 code builds along a straight run (`arm32`);
 //! - pointer-sized values in data that equal a function start.
+//!
+//! A reference to data may lead to a zero-filled part of a segment, where a
+//! program keeps its variables without a starting value (`.bss`). What is only
+//! a number that may be an address (an immediate, a constant beside the code),
+//! a direct call or jump, and a pointer in data need a target that the file has
+//! bytes for.
 //!
 //! Everything here is inferred from bytes. A linear decode can misread data
 //! embedded in code, and a function without a declared size is decoded up to
@@ -25,6 +32,7 @@
 //! list references to an address range and from a function can stand in for
 //! [`QuickRefs`] in the one-call tools.
 
+pub(crate) mod arm32;
 mod gba;
 
 use std::{
@@ -62,11 +70,26 @@ pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
 /// address (`analysis::only_reads_own_address`) from the function index of
 /// 0.2.5 on.
 /// The rows belong to one function index, so none made before is read.
-pub const QUICK_REFS_PROFILE: &str = "quick-references-v4";
+///
+/// v5 (0.2.7) records the uses of variables in the zero-filled part of a
+/// segment, and the addresses that ARM32 code builds.
+pub const QUICK_REFS_PROFILE: &str = "quick-references-v5";
+/// The data reference model of ARM32 images other than those of a Game Boy
+/// Advance.
+const ARM32_MODEL: &str = "ARM32: in code that a function's entry leads to, the word of a \
+     PC-relative literal load and a movw/movt pair, as an address when the image is linked for \
+     one or as a distance that the same straight run adds to PC, and adr";
 const MAGIC: &[u8; 8] = b"ZWQREF01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWQRPT01";
-pub(crate) const FILE_NAME: &str = "quick-references-v4.zwi";
-const PARTIAL_NAME: &str = "quick-references-v4.partial";
+pub(crate) const FILE_NAME: &str = "quick-references-v5.zwi";
+const PARTIAL_NAME: &str = "quick-references-v5.partial";
+/// The files of earlier profiles. They are never read, and a build removes them.
+const STALE_NAMES: [&str; 4] = [
+    "quick-references-v2.zwi",
+    "quick-references-v2.partial",
+    "quick-references-v4.zwi",
+    "quick-references-v4.partial",
+];
 /// Chained unwind records followed from one fragment to its function.
 const MAX_UNWIND_CHAIN: usize = 32;
 /// Exception directory rows read for the chained-parent table.
@@ -84,6 +107,9 @@ const MAX_INDEX_BYTES: u64 = 1024 * 1024 * 1024;
 const ROW_BYTES: usize = 24;
 /// Rows kept in all. Later functions are not indexed once this is reached.
 const MAX_ROWS: usize = 4 * 1024 * 1024;
+/// Rows of zero-filled targets kept besides [`MAX_ROWS`]: they never take the
+/// place of another row. Once this is reached the others still go on.
+const MAX_ZERO_FILLED_ROWS: usize = 1024 * 1024;
 /// Bytes decoded for one function. A longer extent is decoded up to here.
 const MAX_FUNCTION_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DATA_SCAN_BYTES: u64 = 256 * 1024 * 1024;
@@ -236,6 +262,13 @@ pub struct Coverage {
     /// The anchored string bound stopped the recording early.
     #[serde(default)]
     pub anchored_string_limit_reached: bool,
+    /// References to the zero-filled part of a segment, as far as they were
+    /// found. They are part of `references`.
+    #[serde(default)]
+    pub zero_filled_references: usize,
+    /// More of those were found than are kept.
+    #[serde(default)]
+    pub zero_filled_limit_reached: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,6 +465,7 @@ fn is_text_byte(byte: u8) -> bool {
 /// beside computed addresses, [`LENGTH_BYTES`] each.
 fn anchored_strings(
     image: &Image,
+    layout: &Layout,
     index: &FunctionIndex,
     rows: &[Row],
     lengths: &[u8],
@@ -443,6 +477,10 @@ fn anchored_strings(
         .map(|row| row.target)
         .collect();
     targets.dedup();
+    // A variable without a starting value has no text, and ends none.
+    if coverage.zero_filled_references != 0 {
+        targets.retain(|&target| layout.is_mapped(target));
+    }
     // The longest length operand seen for each address. Uses of a prefix
     // of a string load a shorter length for the same address.
     let mut operands: Vec<(u64, u32)> = lengths
@@ -952,10 +990,14 @@ struct PartialHeader {
     coverage: Coverage,
 }
 
-/// Mapped, file-backed address ranges of an image.
+/// The address ranges of an image that references lead to.
 struct Layout {
-    /// `(start, end, executable)`, sorted by start.
+    /// The file-backed ones: `(start, end, executable)`, sorted by start.
     mapped: Vec<(u64, u64, bool)>,
+    /// The readable ranges that the loader fills with zeros behind them, or in
+    /// a segment without file bytes. Only references to data lead there, and
+    /// there are no bytes to read.
+    zero_filled: Vec<(u64, u64)>,
     /// Immediates are tested only when no mapping starts below 64 KiB:
     /// with a low base every small constant would look like an address.
     immediates: bool,
@@ -981,14 +1023,42 @@ impl Layout {
             })
             .collect();
         mapped.sort_unstable();
+        let mut zero_filled: Vec<(u64, u64)> = image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| {
+                !zero_fill && segment.readable && segment.file_size < segment.memory_size
+            })
+            .filter_map(|segment| {
+                let start = segment.address.checked_add(segment.file_size)?;
+                Some((start, segment.address.checked_add(segment.memory_size)?))
+            })
+            .collect();
+        zero_filled.sort_unstable();
         let immediates = mapped.first().is_some_and(|first| first.0 >= 0x1_0000);
-        Self { mapped, immediates }
+        Self {
+            mapped,
+            zero_filled,
+            immediates,
+        }
     }
 
     fn is_mapped(&self, address: u64) -> bool {
         self.mapped
             .iter()
             .any(|(start, end, _)| address >= *start && address < *end)
+    }
+
+    /// Whether a reference to data of this kind may lead to an address that
+    /// the file has no bytes for. A number that is only taken for an address
+    /// because it equals one may not.
+    fn is_zero_filled(&self, kind: RefKind, address: u64) -> bool {
+        kind != RefKind::ImmediateAddress
+            && self
+                .zero_filled
+                .iter()
+                .any(|(start, end)| address >= *start && address < *end)
     }
 }
 
@@ -1047,7 +1117,7 @@ impl Scan<'_> {
     }
 
     fn push(&mut self, kind: RefKind, source: u64, target: u64, size: usize) {
-        if self.rows.len() / ROW_BYTES >= MAX_ROWS {
+        if self.rows.len() / ROW_BYTES >= MAX_ROWS + self.coverage.zero_filled_references {
             self.coverage.row_limit_reached = true;
             return;
         }
@@ -1060,6 +1130,10 @@ impl Scan<'_> {
             RefKind::DataPointer => self.coverage.data_pointers += 1,
             _ => self.coverage.data_references += 1,
         }
+        self.write(kind, source, target, size);
+    }
+
+    fn write(&mut self, kind: RefKind, source: u64, target: u64, size: usize) {
         Row {
             target,
             source,
@@ -1088,9 +1162,31 @@ impl Scan<'_> {
         self.push(kind, source, target, size);
     }
 
+    /// Record a use of data: a memory operand, or an address that is computed.
     fn data(&mut self, kind: RefKind, source: u64, target: u64, size: usize) {
         if self.layout.is_mapped(target) {
             self.push(kind, source, target, size);
+        } else if self.layout.is_zero_filled(kind, target) {
+            if self.coverage.zero_filled_references >= MAX_ZERO_FILLED_ROWS {
+                self.coverage.zero_filled_limit_reached = true;
+                return;
+            }
+            self.coverage.zero_filled_references += 1;
+            match kind {
+                RefKind::IndirectCallSlot | RefKind::IndirectJumpSlot => {
+                    self.coverage.slot_transfers += 1
+                }
+                _ => self.coverage.data_references += 1,
+            }
+            self.write(kind, source, target, size);
+        }
+    }
+
+    /// Record a constant that is taken for the address of data because the file
+    /// has bytes there.
+    fn constant(&mut self, source: u64, target: u64, size: usize) {
+        if self.layout.is_mapped(target) {
+            self.push(RefKind::DataAddress, source, target, size);
         }
     }
 }
@@ -1235,6 +1331,7 @@ fn scan_x86(
     window: &mut CodeWindow<'_>,
     bits: u32,
     info: &mut InstructionInfoFactory,
+    dos: Option<&crate::mz::Program>,
 ) -> bool {
     let image = window.image();
     let mut cursor = scan.start;
@@ -1319,6 +1416,18 @@ fn scan_x86(
                     .then(|| x86_static_memory(instruction))
                     .flatten()
             };
+            if let Some(program) = dos {
+                let kind = match instruction.flow_control() {
+                    FlowControl::Call => RefKind::Call,
+                    FlowControl::UnconditionalBranch => RefKind::Jump,
+                    FlowControl::ConditionalBranch => RefKind::ConditionalBranch,
+                    _ => continue,
+                };
+                if let Some(target) = program.transfer_target(source) {
+                    scan.transfer(kind, source, target, size);
+                }
+                continue;
+            }
             match instruction.flow_control() {
                 FlowControl::Call if near => {
                     let target = near_target();
@@ -2080,12 +2189,7 @@ fn scan_avr(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>) -> bool {
                         && count - at <= AVR_PAIR_WINDOW
                     {
                         let address = u64::from(*value) << 8 | u64::from(low_value);
-                        scan.data(
-                            RefKind::DataAddress,
-                            pc,
-                            crate::avr::DATA_VMA + address,
-                            size,
-                        );
+                        scan.constant(pc, crate::avr::DATA_VMA + address, size);
                         low[pair] = None;
                     }
                 }
@@ -2149,7 +2253,7 @@ fn scan_xtensa(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>) -> bool {
                 if let Ok(word) = <[u8; 4]>::try_from(window.get(literal, 4)) {
                     let value = u64::from(u32::from_le_bytes(word));
                     if value != 0 {
-                        scan.data(RefKind::DataAddress, pc, value, size);
+                        scan.constant(pc, value, size);
                     }
                 }
             }
@@ -2225,7 +2329,7 @@ fn scan_m68k(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, cpu: crate::m68k:
                     Ea::AbsW(address) | Ea::AbsL(address) | Ea::PcDisp(address) => address,
                     Ea::PcIndex(address, _) => address,
                     Ea::Imm(address) if mnemonic == "movea" && size == 6 => {
-                        scan.data(RefKind::DataAddress, pc, u64::from(address), size);
+                        scan.constant(pc, u64::from(address), size);
                         continue;
                     }
                     _ => continue,
@@ -2910,19 +3014,27 @@ pub fn build(
                 end,
             };
             let readable = match isa {
-                Some(InstructionSet::X86) => scan_x86(&mut scan, &mut window, 64, &mut info),
-                Some(InstructionSet::X86_32) => scan_x86(&mut scan, &mut window, 32, &mut info),
-                Some(InstructionSet::X86_16) => scan_x86(&mut scan, &mut window, 16, &mut info),
+                Some(InstructionSet::X86) => scan_x86(&mut scan, &mut window, 64, &mut info, None),
+                Some(InstructionSet::X86_32) => {
+                    scan_x86(&mut scan, &mut window, 32, &mut info, None)
+                }
+                Some(InstructionSet::X86_16) => {
+                    scan_x86(&mut scan, &mut window, 16, &mut info, image.mz())
+                }
                 Some(InstructionSet::Aarch64) => scan_aarch64(&mut scan, &mut window),
                 Some(InstructionSet::Arm32(default)) if image.info.format == crate::gba::FORMAT => {
                     let mode = function.arm_mode().unwrap_or(default);
                     gba::scan(&mut scan, image, mode, &mut gba_far)
                 }
-                Some(InstructionSet::Arm32(default)) => scan_arm32(
-                    &mut scan,
-                    &mut window,
-                    function.arm_mode().unwrap_or(default),
-                ),
+                Some(InstructionSet::Arm32(default)) => {
+                    let mode = function.arm_mode().unwrap_or(default);
+                    arm32::scan(&mut scan, &mut window, mode, &|address| {
+                        index
+                            .at_entry(address)
+                            .is_some_and(|entry| entry.arm_mode() == Some(ArmMode::Thumb))
+                    });
+                    scan_arm32(&mut scan, &mut window, mode)
+                }
                 Some(InstructionSet::Riscv(xlen)) => scan_riscv(&mut scan, &mut window, xlen),
                 Some(InstructionSet::Power(variant)) => scan_power(
                     &mut scan,
@@ -2970,22 +3082,28 @@ pub fn build(
     );
 
     // A 16-bit NE module's relocation records patch far pointers; the
-    // internal ones are data references at the places they patch.
+    // internal ones are data references at the places they patch. Those of
+    // a DOS program patch segment words.
     if isa == Some(InstructionSet::X86_16) {
-        if let Ok(Some(relocations)) = image.ne_relocation_index() {
-            let ne_layout = Layout::new(image);
-            let mut ne_scan = Scan {
-                layout: &ne_layout,
-                rows: &mut rows,
-                lengths: &mut Vec::new(),
-                coverage: &mut coverage,
-                function: NO_FUNCTION,
-                start: 0,
-                end: 0,
-            };
+        let segment_words = image.mz().map(|program| program.segment_words());
+        let relocations = image.ne_relocation_index();
+        let ne_layout = Layout::new(image);
+        let mut ne_scan = Scan {
+            layout: &ne_layout,
+            rows: &mut rows,
+            lengths: &mut Vec::new(),
+            coverage: &mut coverage,
+            function: NO_FUNCTION,
+            start: 0,
+            end: 0,
+        };
+        for (source, segment) in segment_words.into_iter().flatten() {
+            ne_scan.data(RefKind::DataAddress, source, segment, 2);
+        }
+        if let Ok(Some(relocations)) = relocations {
             for (source, target) in relocations.iter() {
                 if let crate::ne::NeRelocation::Internal { address } = target {
-                    ne_scan.data(RefKind::DataAddress, *source, *address, 4);
+                    ne_scan.constant(*source, *address, 4);
                 }
             }
             if let Ok(Some(fixups)) = image.ne_fixup_index() {
@@ -3036,7 +3154,7 @@ pub fn build(
         .flat_map(|ordinal| ordinal.to_le_bytes())
         .collect();
     coverage.references = decoded.len();
-    let anchored = anchored_strings(image, index, &decoded, &lengths, &mut coverage);
+    let anchored = anchored_strings(image, &layout, index, &decoded, &lengths, &mut coverage);
     drop(lengths);
     let chained: Vec<u8> = pe_chained_parents(snapshot, image, index)
         .into_iter()
@@ -3050,6 +3168,7 @@ pub fn build(
     let status = if isa.is_none() {
         RefStatus::Unsupported
     } else if coverage.row_limit_reached
+        || coverage.zero_filled_limit_reached
         || coverage.decode_limit_reached
         || coverage.data_scan_limit_reached
         || coverage.unreadable_functions != 0
@@ -3075,6 +3194,12 @@ pub fn build(
             Some(InstructionSet::X86_32) => {
                 "i386: absolute memory operands and immediates equal to a mapped address"
             }
+            Some(InstructionSet::X86_16) if image.mz().is_some() => {
+                "DOS program: near calls and jumps within their segment's 64 KiB window, far calls \
+                 and jumps whose segment a relocation patches, and each relocated segment word as a \
+                 reference to the start of that segment; offsets in 16-bit memory operands, \
+                 immediates and stored pointers are not matched to addresses"
+            }
             Some(InstructionSet::X86_16) => {
                 "16-bit NE: near calls and jumps within their segment's 64 KiB window, and internal \
                  far pointers that relocation records patch; 16-bit memory operands and \
@@ -3089,9 +3214,7 @@ pub fn build(
                  an address when it is one, calls and jumps through a register loaded so, and \
                  adr"
             }
-            Some(InstructionSet::Arm32(_)) => {
-                "ARM32: none. Only direct branches and data pointers are indexed"
-            }
+            Some(InstructionSet::Arm32(_)) => ARM32_MODEL,
             Some(InstructionSet::MipsI) => "MIPS-I: no quick scan. Use saved graph references",
             Some(InstructionSet::Mips(_)) => {
                 "MIPS32/MIPS64: lui constants with addiu, ori, addu and loads or stores within \
@@ -3138,8 +3261,7 @@ pub fn build(
         ],
     )?;
     let _ = std::fs::remove_file(directory.join(PARTIAL_NAME));
-    // Files of the earlier profile are never read again.
-    for stale in ["quick-references-v2.zwi", "quick-references-v2.partial"] {
+    for stale in STALE_NAMES {
         let _ = std::fs::remove_file(directory.join(stale));
     }
     progress(1.0);
@@ -3636,6 +3758,162 @@ pub(crate) mod tests {
         assert_eq!(direct.index_id(), resumed_id);
     }
 
+    /// An index that a release up to 0.2.6 made has no use of a variable without
+    /// a starting value. It is not read, and goes when the new one is built.
+    #[test]
+    fn an_index_of_an_earlier_profile_is_not_read_and_goes() {
+        let built = prepare("qrefs-older", &elf_with_call());
+        let refs = ready(&built);
+        let folder = directory(&built.root, &built.binary_id, false).unwrap();
+        let state = || load(&built.root, &built.binary_id, built.index.index_id()).unwrap();
+        assert!(matches!(state(), Stored::Ready(_)));
+        std::fs::rename(folder.join(FILE_NAME), folder.join(STALE_NAMES[2])).unwrap();
+        std::fs::write(folder.join(STALE_NAMES[3]), b"unfinished").unwrap();
+        assert!(matches!(state(), Stored::Absent));
+        assert_eq!(ready(&built).index_id(), refs.index_id());
+        for name in STALE_NAMES {
+            assert!(!folder.join(name).exists(), "{name}");
+        }
+        assert!(matches!(state(), Stored::Ready(_)));
+    }
+
+    /// The data of [`with_variables`]: 16 bytes in the file, then zeros.
+    const VARIABLES: u64 = 0x70_0000;
+    const VARIABLES_END: u64 = VARIABLES + 0x100;
+
+    /// An x86-64 program at 0x401000 with a data segment at [`VARIABLES`]. An
+    /// instruction is its bytes up to a displacement or an immediate, the
+    /// address it names, how it does so, and the bytes behind.
+    fn with_variables(code: &[(&[u8], u64, bool, &[u8])], flags: u32) -> (Vec<u8>, Vec<u64>) {
+        let mut text = Vec::new();
+        let mut starts = Vec::new();
+        for (opcode, target, relative, rest) in code {
+            starts.push(0x40_1000 + text.len() as u64);
+            text.extend_from_slice(opcode);
+            let next = 0x40_1000 + (text.len() + 4 + rest.len()) as u64;
+            let value = if *relative {
+                target.wrapping_sub(next)
+            } else {
+                *target
+            };
+            text.extend_from_slice(&(value as u32).to_le_bytes());
+            text.extend_from_slice(rest);
+        }
+        text.push(0xc3);
+        let mut elf = fixtures::elf64_code(&text);
+        for at in [24, 80, 88] {
+            elf[at..at + 8].copy_from_slice(&0x40_1000_u64.to_le_bytes());
+        }
+        elf[56] = 2;
+        elf[120..124].copy_from_slice(&1_u32.to_le_bytes());
+        elf[124..128].copy_from_slice(&flags.to_le_bytes());
+        // Offset, address, physical address, size in the file and in memory.
+        for (at, value) in [0, VARIABLES, VARIABLES, 0x10, 0x100]
+            .into_iter()
+            .enumerate()
+        {
+            elf[128 + at * 8..][..8].copy_from_slice(&value.to_le_bytes());
+        }
+        (elf, starts)
+    }
+
+    /// The uses of a variable without a starting value are listed like those of
+    /// any other. A number that equals its address, a direct call to it, and an
+    /// address behind the segment are not.
+    #[test]
+    fn a_variable_without_a_starting_value_has_its_uses() {
+        let zero = VARIABLES + 0x20;
+        let code: [(&[u8], u64, bool, &[u8]); 11] = [
+            (&[0x8b, 0x05], zero, true, &[]),          // mov eax, [rip + zero]
+            (&[0x89, 0x05], zero, true, &[]),          // mov [rip + zero], eax
+            (&[0x83, 0x05], zero, true, &[1]),         // add dword [rip + zero], 1
+            (&[0x48, 0x8d, 0x05], zero, true, &[]),    // lea rax, [rip + zero]
+            (&[0xff, 0x15], zero, true, &[]),          // call [rip + zero]
+            (&[0x8b, 0x04, 0x25], zero, false, &[]),   // mov eax, [zero]
+            (&[0xbf], zero, false, &[]),               // mov edi, zero
+            (&[0xe8], zero, true, &[]),                // call zero
+            (&[0x8b, 0x05], VARIABLES_END, true, &[]), // mov eax, [rip + end]
+            (&[0xbf], VARIABLES + 8, false, &[]),      // mov edi, data
+            (&[0x8b, 0x05], VARIABLES + 8, true, &[]), // mov eax, [rip + data]
+        ];
+        let (elf, at) = with_variables(&code, 6);
+        let built = prepare("qrefs-zero-filled", &elf);
+        let refs = ready(&built);
+        let rows = |start, end| {
+            let (total, rows) = refs.references_to(start, end, 0, 64);
+            assert_eq!(total, rows.len());
+            let mut rows: Vec<_> = rows.iter().map(|row| (row.source, row.kind)).collect();
+            rows.sort_unstable();
+            rows
+        };
+        let expected = [
+            (at[0], RefKind::DataRead),
+            (at[1], RefKind::DataWrite),
+            (at[2], RefKind::DataReadWrite),
+            (at[3], RefKind::DataAddress),
+            (at[4], RefKind::IndirectCallSlot),
+            (at[5], RefKind::DataRead),
+        ];
+        assert_eq!(rows(zero, zero + 1), expected);
+        assert_eq!(rows(VARIABLES + 0x10, u64::MAX), expected);
+        assert_eq!(
+            rows(VARIABLES, VARIABLES + 0x10),
+            [
+                (at[9], RefKind::ImmediateAddress),
+                (at[10], RefKind::DataRead)
+            ]
+        );
+        let coverage = &refs.header.coverage;
+        assert_eq!(coverage.zero_filled_references, expected.len());
+        assert_eq!((coverage.data_references, coverage.slot_transfers), (7, 1));
+        assert_eq!(coverage.unmapped_targets, 1);
+
+        // Nothing is in memory that cannot be read.
+        let (elf, _) = with_variables(&code, 0);
+        let refs = ready(&prepare("qrefs-zero-unreadable", &elf));
+        assert_eq!(refs.header.coverage.zero_filled_references, 0);
+    }
+
+    /// The uses of such variables have room of their own: they neither take the
+    /// place of another row nor end the scan.
+    #[test]
+    fn uses_of_zero_filled_variables_do_not_displace_other_rows() {
+        let layout = Layout {
+            mapped: vec![(0x1000, 0x2000, true)],
+            zero_filled: vec![(0x2000, 0x3000)],
+            immediates: false,
+        };
+        let mut rows = vec![0; MAX_ROWS * ROW_BYTES];
+        let mut coverage = Coverage {
+            zero_filled_references: 1,
+            ..Coverage::default()
+        };
+        let mut scan = Scan {
+            layout: &layout,
+            rows: &mut rows,
+            lengths: &mut Vec::new(),
+            coverage: &mut coverage,
+            function: 0,
+            start: 0x1000,
+            end: 0x1100,
+        };
+        scan.data(RefKind::DataRead, 0x1000, 0x2000, 4);
+        assert_eq!(scan.rows.len(), (MAX_ROWS + 1) * ROW_BYTES);
+        scan.data(RefKind::DataRead, 0x1000, 0x1800, 4);
+        assert!(!scan.coverage.row_limit_reached);
+        assert_eq!(scan.rows.len(), (MAX_ROWS + 2) * ROW_BYTES);
+        scan.data(RefKind::DataRead, 0x1000, 0x1800, 4);
+        assert!(scan.coverage.row_limit_reached);
+
+        scan.coverage.row_limit_reached = false;
+        scan.rows.clear();
+        scan.coverage.zero_filled_references = MAX_ZERO_FILLED_ROWS;
+        scan.data(RefKind::DataRead, 0x1000, 0x2000, 4);
+        assert!(scan.rows.is_empty() && scan.coverage.zero_filled_limit_reached);
+        scan.data(RefKind::DataRead, 0x1000, 0x1800, 4);
+        assert!(scan.rows.len() == ROW_BYTES && !scan.coverage.row_limit_reached);
+    }
+
     /// A bounded scan whose call was cancelled stops after its first batch
     /// and saves its state, as at a passed deadline; an unbounded scan
     /// ignores the cancellation.
@@ -3688,6 +3966,7 @@ pub(crate) mod tests {
     fn aarch64_patterns_follow_the_a64_encodings() {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            zero_filled: Vec::new(),
             immediates: true,
         };
         fn words(words: &[u32]) -> Vec<u8> {
@@ -3748,6 +4027,7 @@ pub(crate) mod tests {
     fn only_a_branch_to_the_own_entry_is_a_self_jump() {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            zero_filled: Vec::new(),
             immediates: true,
         };
         let code: Vec<u8> = [
@@ -3799,6 +4079,7 @@ pub(crate) mod tests {
     fn aarch64_records_the_length_beside_a_computed_address() {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            zero_filled: Vec::new(),
             immediates: true,
         };
         let run = |words: &[u32]| {
@@ -4098,6 +4379,7 @@ pub(crate) mod tests {
     fn a64_data_rows(code: &[u32]) -> Vec<(u64, u64, RefKind)> {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            zero_filled: Vec::new(),
             immediates: true,
         };
         let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -4439,6 +4721,7 @@ pub(crate) mod tests {
                 (0x1000 + 5 * stride + 7, 0x1000 + 5 * stride + 9, false),
                 (0x1000 + 9 * stride - 4, 0x1000 + 9 * stride + 4, false),
             ],
+            zero_filled: Vec::new(),
             immediates: false,
         };
         // Inside a mapping: the next stride point, as before.

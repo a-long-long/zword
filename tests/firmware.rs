@@ -334,6 +334,142 @@ fn arm32_raw_image_selects_and_decompiles() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// `--code` states where the code of a raw image is: a function defined at a
+/// Thumb address there decompiles, and the view says whose word it is. Without
+/// the option the view is what it was.
+#[test]
+fn code_ranges_of_a_raw_image_are_the_users_word() {
+    let root = scratch("code-ranges");
+    let store = root.join("store");
+    let store = store.to_str().unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/raw_arm32/thumb.bin"
+    );
+    let base = ["--arch", "arm", "--base", "0x20040000", "--store", store];
+    let select = |more: &[&str]| {
+        let args = [&["firmware", "select", path][..], &base[..], more].concat();
+        zword(&args)
+    };
+    let inferred = select(&[]);
+    assert_eq!(inferred["view"]["layout_state"], "inferred_layout");
+    // The id 0.2.6 gives this view.
+    assert_eq!(
+        inferred["binary_id"],
+        "0b953f4b4a9ade57e2da08ca0e21b2400ffcc1f61aa57cc561e880d0557ec36a"
+    );
+
+    let stated = select(&["--code", "0x20040000:0x20040318"]);
+    let id = stated["binary_id"].as_str().unwrap();
+    assert_ne!(id, inferred["binary_id"]);
+    assert_eq!(stated["view"]["layout_state"], "user_supplied");
+    assert_eq!(stated["layout"]["state"], "user_supplied");
+    let segments = stated["view"]["segments"].as_array().unwrap();
+    let shape: Vec<_> = segments
+        .iter()
+        .map(|segment| (segment["name"].as_str().unwrap(), &segment["executable"]))
+        .collect();
+    assert_eq!(shape, [("code", &true.into()), ("data", &false.into())]);
+    let plan = zword(&["sweep-prepare", id, "--store", store]).to_string();
+    let warning = "the code ranges are supplied by the user";
+    assert!(plan.contains(warning), "{plan}");
+    // The same ranges in another order and in parts are the same view.
+    let parts = [
+        "--code",
+        "0x20040100:0x20040318",
+        "--code",
+        "0x20040000:0x20040100",
+    ];
+    assert_eq!(select(&parts)["binary_id"], id);
+
+    // The references know the Thumb code too: `mix` has six callers, of which
+    // four stand in a table and nothing leads to the others.
+    let callers = zword(&["callers", id, "0x2004019c", "--store", store]);
+    let rows = callers["callers"].as_array().unwrap();
+    let rows: Vec<_> = rows.iter().map(|row| row["address"].as_str()).collect();
+    let expected = [
+        "0x200401dc",
+        "0x200401f4",
+        "0x20040220",
+        "0x2004023c",
+        "0x20040288",
+        "0x200402c4",
+    ];
+    assert_eq!(rows, expected.map(Some), "{callers}");
+
+    // `leftover`, which nothing leads to, by its Thumb address.
+    zword(&[
+        "define-function",
+        id,
+        "--address",
+        "0x20040289",
+        "--store",
+        store,
+    ]);
+    let text = zword(&["decompile", id, "0x20040289", "--store", store]).to_string();
+    assert!(text.contains("sub_20040288"), "{text}");
+
+    // Where no code is, nothing is read as code: the first byte is no entry.
+    let later = select(&["--code", "0x20040100:0x20040318"]);
+    assert!(later["view"]["entry"].is_null(), "{later}");
+
+    for (ranges, message) in [
+        (&["0x20040010:0x20040010"][..], "is empty"),
+        (&["0x20040020:0x20040010"], "ends before it starts"),
+        (&["0x20040001:0x20040010"], "not aligned"),
+        (&["0x2003fff0:0x20040010"], "outside the image"),
+        (&["0x20040000:0x20050000"], "outside the image"),
+        (&["20040000:20040010"], "invalid --code"),
+        (&["0x20040000"], "invalid --code"),
+        (
+            &["0x20040000:0x20040020", "0x20040010:0x20040030"],
+            "overlaps",
+        ),
+    ] {
+        let mut args = [&["firmware", "select", path][..], &base[..]].concat();
+        args.extend(ranges.iter().flat_map(|range| ["--code", range]));
+        let error = zword_fails(&args);
+        assert!(error.contains(message), "{ranges:?}: {error}");
+    }
+    // Other operations and layouts that are not inferred refuse it.
+    let code = ["--code", "0x20040000:0x20040010"];
+    let error = zword_fails(&[&["firmware", "inspect", path][..], &code[..]].concat());
+    assert!(error.contains("--code is for select"), "{error}");
+    let cortex = [
+        "firmware", "select", path, "--arch", "cortex-m", "--base", "0x0",
+    ];
+    let error = zword_fails(&[&cortex[..], &code[..]].concat());
+    assert!(error.contains("--code is for select"), "{error}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// AArch64 code is aligned to four bytes.
+#[test]
+fn code_ranges_of_an_aarch64_image_hold_whole_instructions() {
+    let root = scratch("code-ranges-a64");
+    let (path, store) = (root.join("a64.raw"), root.join("store"));
+    let mut image = [0_u8; 0x20];
+    put(&mut image, 0, 0xd65f_03c0); // ret
+    fs::write(&path, image).unwrap();
+    let common = [
+        "firmware",
+        "select",
+        path.to_str().unwrap(),
+        "--arch",
+        "aarch64",
+        "--base",
+        "0x8000",
+        "--store",
+        store.to_str().unwrap(),
+        "--code",
+    ];
+    let stated = zword(&[&common[..], &["0x8000:0x8004"]].concat());
+    assert_eq!(stated["view"]["layout_state"], "user_supplied");
+    let error = zword_fails(&[&common[..], &["0x8000:0x8006"]].concat());
+    assert!(error.contains("multiples of 4"), "{error}");
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A Cortex-M flash dump for base 0x08000000: initial SP, a reset vector to
 /// 0x08000040 (`movs r0, #42; bx lr`) and, reached by no vector or call,
 /// 0x08000050: `adds r0, #1; bx lr`.

@@ -31,11 +31,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::analysis::Limits;
 use crate::image::{Image, OwnedSnapshot};
-use crate::ir::{BinaryOp, CallConvention, Effect};
+use crate::ir::{BinaryOp, CallConvention, Effect, X86SystemOp};
 use crate::ssa::Variable;
 
-use super::calls::{UsedReads, argument_registers};
-use super::hir::{ArgLoc, CondCode, Function, IssueKind, Op, Target, Terminator, Value, ValueId};
+use super::a64_first_look;
+use super::calls::{CalleeSource, UsedReads, argument_registers};
+use super::hir::{
+    ArgLoc, CondCode, Function, IntrinsicDef, IssueKind, Op, Target, Terminator, Value, ValueId,
+    VarId,
+};
 use super::id_hash::{keep, make_room};
 use super::library_types::{BodyReturn, BodySignature};
 use super::lifted_callees::LiftedCallees;
@@ -45,7 +49,9 @@ use super::result_address_stores;
 use super::result_addresses::{self, Answer, ResultAddress};
 use super::return_uses::{CallerIndex, UnreadResult};
 use super::second_registers::{self, AfterCall, ArmEntry, Own, OwnCode, SecondRegister};
+use super::shown_arguments::{self, Shown};
 use super::ssa_build::{self, BuildOptions};
+use super::tailcall;
 use super::void_callees::{self, Left, LeftBody, OwnLeft, Place};
 
 /// Bounds of one callee's traversal: wrappers and argument checks are
@@ -169,9 +175,44 @@ pub struct BodyReads {
     /// older one of the fields above leaves an instruction open. A caller
     /// under the same bit is answered from here. Set by [`analyze`] only.
     pub today: Option<Box<BodyReads>>,
+    /// The body keeps the registers of a variable argument list
+    /// ([`keeps_variable_arguments`]): its callers may pass more than it shows.
+    pub variadic: bool,
+    /// For each block that ends in a jump through a pointer, by the address at
+    /// which it starts: the registers that reach it as received, and those whose
+    /// entry value reaches it in the register of another argument. The look at a
+    /// body follows a jump to a PLT stub into it.
+    pub into_jumps: Vec<(u64, u32, u32)>,
+    /// The registers of `taken` that nothing reads but as the rest of a register
+    /// whose low part was written (`mov cx, [rdi]; mov [rsp], cx`), and ECX where
+    /// CPUID does not look at it ([`idle_subleaf`]).
+    pub rest: u32,
+    /// The lift does not know an instruction of the body: behind it nothing is
+    /// known of any register. Set by [`analyze`] only.
+    pub opaque: bool,
 }
 
 impl BodyReads {
+    /// Adds the reads that another lift of the same body shows. Each of them
+    /// shows the least that the body reads.
+    fn join(&mut self, other: Self) {
+        let whole = self.direct & !self.rest | other.direct & !other.rest;
+        self.direct |= other.direct;
+        self.rest = self.direct & !whole;
+        self.moved |= other.moved;
+        self.variadic |= other.variadic;
+        for handed in other.forwarded {
+            if !self.forwarded.contains(&handed) {
+                self.forwarded.push(handed);
+            }
+        }
+        for jump in other.into_jumps {
+            if !self.into_jumps.contains(&jump) {
+                self.into_jumps.push(jump);
+            }
+        }
+    }
+
     /// Keep the pre-bit-75 masks intact in the shared cache. A caller
     /// excludes the interior slots only when its own profile asks.
     pub(crate) fn stack_masks(
@@ -537,6 +578,8 @@ fn body_reads_beside(
     // the value, and the operands of `or r, -1` and `and r, 0`.
     let mut parts: Vec<(ValueId, ValueId)> = Vec::new();
     let mut named: Vec<ValueId> = Vec::new();
+    // What CPUID takes without looking at it.
+    let mut idle: Vec<ValueId> = Vec::new();
     let either = match convention {
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => written_either_way(function),
         _ => Vec::new(),
@@ -620,7 +663,15 @@ fn body_reads_beside(
                     operands.push(*addr);
                     stored.push((*v, id));
                 }
-                op => op.for_each_operand(|operand| operands.push(operand)),
+                op => {
+                    let unused = idle_subleaf(function, op);
+                    idle.extend(unused);
+                    op.for_each_operand(|operand| {
+                        if Some(operand) != unused {
+                            operands.push(operand);
+                        }
+                    });
+                }
             }
             for &operand in &operands {
                 mark(operand, &mut used, &mut work);
@@ -642,6 +693,16 @@ fn body_reads_beside(
                         .iter()
                         .map(|&(loc, value)| (usize::from(loc.var()), value));
                     let others = if others { unnamed } else { 0 };
+                    if let Some(insn) = function.insns.get(block.first_insn as usize) {
+                        let (mut handed, mut moved) = (others, 0);
+                        for (var, value) in values.clone() {
+                            match handed_bit(var, value) {
+                                0 if bit_of.contains_key(&var) => moved |= entry_bit(value),
+                                bit => handed |= bit,
+                            }
+                        }
+                        result.into_jumps.push((insn.address, handed, moved));
+                    }
                     result.through |= through(&mut values, *target, others);
                 }
             }
@@ -736,8 +797,18 @@ fn body_reads_beside(
             }
         }
     }
+    let inserts = |value: &Value| matches!(value.op, Op::Insert { .. });
+    let start = (sysv && (!idle.is_empty() || function.values.iter().any(inserts)))
+        .then(|| (used.clone(), work.clone()));
+    for &value in &idle {
+        mark(value, &mut used, &mut work);
+    }
     follow(&mut used, &mut work);
     let named_reads = entries(&used);
+    if let Some((mut used, mut work)) = start {
+        follow_parts(function, &mut used, &mut work);
+        result.rest = named_reads & !entries(&used);
+    }
     let mut with_saves = |of_open: bool| {
         for &(value, id) in &stored {
             if saves.contains(&id) && open.contains(&id) == of_open {
@@ -754,7 +825,8 @@ fn body_reads_beside(
     if let Some(before) = before {
         (used, work) = before;
     }
-    for value in named.into_iter().chain(parts.iter().map(|&(_, of)| of)) {
+    let parts = parts.iter().map(|&(_, of)| of);
+    for value in named.into_iter().chain(parts).chain(idle) {
         mark(value, &mut used, &mut work);
     }
     if !named_al {
@@ -792,6 +864,7 @@ fn body_reads_beside(
         }
     }
     result.inputs = super::entry_registers::body(function, convention, &stored, tail_jumps);
+    result.variadic = variadic || keeps_variable_arguments(function, convention, &stored);
     forwarded.sort_unstable();
     result.forwarded = forwarded;
     core_forwarded.sort_unstable();
@@ -807,6 +880,139 @@ fn body_reads_beside(
         &mut result.stack_widths,
     );
     result
+}
+
+/// Whether the function keeps the argument registers behind its named parameters
+/// for `va_arg`: `stp x2, x3, [sp, #16]; stp x4, x5, [sp, #32]; ...`, up to the
+/// last one, in their order without a gap, and loads none of them from its place
+/// alone, as it would a parameter that it put away. (System V code that gets
+/// floating-point arguments as well also asks AL how many.) A compiler that knows
+/// which of them `va_arg` takes keeps only those; such a function looks like
+/// one that puts parameters away, and reads what it keeps.
+fn keeps_variable_arguments(
+    function: &Function,
+    convention: CallConvention,
+    stored: &[(ValueId, ValueId)],
+) -> bool {
+    if !matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::Aapcs64
+    ) {
+        return false;
+    }
+    let sp = (0..function.vars.len())
+        .filter_map(|index| VarId::try_from(index).ok())
+        .find(|&var| {
+            super::calls::stack_pointer(convention).is_some_and(|root| function.var_is(var, root))
+        });
+    let Some(sp) = sp else {
+        return false;
+    };
+    let place = |address| super::stack_arguments::deep_stack_offset(function, address, sp);
+    let kept = |root: &str| {
+        let store = stored
+            .iter()
+            .find(|&&(value, _)| function.is_entry_value(value, root))?;
+        match function.value(store.1).op {
+            Op::Store { addr, .. } => place(addr),
+            _ => None,
+        }
+    };
+    let (mut first, mut registers) = (None::<i64>, 0);
+    for root in argument_registers(convention).iter().rev() {
+        let Some(slot) = kept(root).filter(|&slot| first.is_none_or(|first| slot == first - 8))
+        else {
+            break;
+        };
+        (first, registers) = (Some(slot), registers + 1);
+    }
+    let Some(first) = first.filter(|_| registers > 1) else {
+        return false;
+    };
+    let area = first..first + 8 * registers;
+    !function.values.iter().any(|value| {
+        matches!(value.op, Op::Load { addr, .. }
+            if place(addr).is_some_and(|slot| area.contains(&slot)))
+    })
+}
+
+/// ECX of a CPUID whose leaf in EAX is one without a second index: the code sets
+/// EAX alone, and what ECX holds is left from before.
+fn idle_subleaf(function: &Function, op: &Op) -> Option<ValueId> {
+    let Op::Intrinsic { name, args } = op else {
+        return None;
+    };
+    let IntrinsicDef::Effect { effect, reads, .. } = function.intrinsics.get(*name as usize)?
+    else {
+        return None;
+    };
+    let cpuid = Effect::X86System {
+        op: X86SystemOp::Cpuid,
+    };
+    if **effect != cpuid {
+        return None;
+    }
+    let value = |root: &str| {
+        let at = reads.iter().position(|&var| function.var_is(var, root))?;
+        args.get(at).copied()
+    };
+    let mut leaf = value("rax")?;
+    for _ in 0..4 {
+        leaf = match function.value(leaf).op {
+            Op::Ext { signed: false, v } | Op::Extract { lo: 0, v } => v,
+            _ => break,
+        };
+    }
+    let known = match function.value(leaf).op {
+        Op::Const(leaf) => leaf.get(),
+        Op::Bin(BinaryOp::Xor, a, b) if same_bits(function, a, b) => 0,
+        _ => return None,
+    };
+    let alone = [0, 1, 0x8000_0000, 0x8000_0001].contains(&known);
+    alone.then(|| value("rcx")).flatten()
+}
+
+/// Marks in `used` what the values of `work` are joined or cut from. The part of
+/// a register that an instruction wrote stands for itself: the rest, from before
+/// the write, is not read with it.
+fn follow_parts(function: &Function, used: &mut [bool], work: &mut Vec<ValueId>) {
+    let mark = |id: ValueId, used: &mut [bool], work: &mut Vec<ValueId>| {
+        if let Some(slot) = used.get_mut(id as usize)
+            && !std::mem::replace(slot, true)
+        {
+            work.push(id);
+        }
+    };
+    while let Some(id) = work.pop() {
+        let value = function.value(id);
+        match &value.op {
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs.iter() {
+                    mark(input, used, work);
+                }
+            }
+            Op::Insert { into, .. } => mark(*into, used, work),
+            Op::Extract { lo, v } => {
+                let (low, high) = (u16::from(*lo), u16::from(*lo) + value.bits);
+                let mut of = *v;
+                for _ in 0..8 {
+                    let Op::Insert { lo, into, v } = function.value(of).op else {
+                        break;
+                    };
+                    let (from, to) = (u16::from(lo), u16::from(lo) + function.value(v).bits);
+                    of = if from <= low && high <= to {
+                        v
+                    } else if high <= from || to <= low {
+                        into
+                    } else {
+                        break;
+                    };
+                }
+                mark(of, used, work);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The writes of a register under two opposite conditions in ARM32 code
@@ -1000,6 +1206,8 @@ std::thread_local! {
     static PLAN_OUTPUTS_025: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The same of the outputs of 0.2.6 (semantic bit 89).
     static PLAN_OUTPUTS_026: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The same of the outputs of 0.2.7 (semantic bit 88).
+    static PLAN_OUTPUTS_027: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While the returned guard lives, the callee-types layer's reads under the
@@ -1015,6 +1223,7 @@ pub(crate) fn plan_analysis(analysis: crate::analysis::AnalysisProfile) -> PlanA
         analysis: PLAN_ANALYSIS.with(|plan| plan.replace(Some(analysis))),
         outputs_025: PLAN_OUTPUTS_025.with(|made| made.replace(false)),
         outputs_026: PLAN_OUTPUTS_026.with(|made| made.replace(false)),
+        outputs_027: PLAN_OUTPUTS_027.with(|made| made.replace(false)),
     }
 }
 
@@ -1023,6 +1232,7 @@ pub(crate) struct PlanAnalysis {
     analysis: Option<crate::analysis::AnalysisProfile>,
     outputs_025: bool,
     outputs_026: bool,
+    outputs_027: bool,
 }
 
 impl PlanAnalysis {
@@ -1033,12 +1243,27 @@ impl PlanAnalysis {
         self
     }
 
-    /// The same of semantic bit 89. Without this it is a plan of 0.2.5 or
-    /// earlier.
+    /// The same of semantic bit 89. Without this and the next it is a plan of
+    /// 0.2.5 or earlier, or one of 0.2.6 for code whose graphs that release did
+    /// not change.
     pub(crate) fn made_with_outputs_026(self, made: bool) -> Self {
         PLAN_OUTPUTS_026.with(|outputs| outputs.set(made));
         self
     }
+
+    /// The same of semantic bit 88. Without this it is a plan of 0.2.6 or
+    /// earlier, or one of code whose texts 0.2.7 does not change.
+    pub(crate) fn made_with_outputs_027(self, made: bool) -> Self {
+        PLAN_OUTPUTS_027.with(|outputs| outputs.set(made));
+        self
+    }
+}
+
+/// Whether this thread runs a one-function command or a plan with semantic bit
+/// 88, and not a plan of an earlier release.
+pub(crate) fn plan_has_outputs_027() -> bool {
+    PLAN_ANALYSIS.with(std::cell::Cell::get).is_none()
+        || PLAN_OUTPUTS_027.with(std::cell::Cell::get)
 }
 
 impl Drop for PlanAnalysis {
@@ -1046,6 +1271,7 @@ impl Drop for PlanAnalysis {
         PLAN_ANALYSIS.with(|plan| plan.set(self.analysis));
         PLAN_OUTPUTS_025.with(|made| made.set(self.outputs_025));
         PLAN_OUTPUTS_026.with(|made| made.set(self.outputs_026));
+        PLAN_OUTPUTS_027.with(|made| made.set(self.outputs_027));
     }
 }
 
@@ -1057,6 +1283,9 @@ thread_local! {
     /// Whether the function this thread is decompiling is answered with
     /// [`BodyReads::taken`] ([`taken_reads`]).
     static TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether it is told what the function behind a stub reads
+    /// ([`reads_behind_stubs`]).
+    static BEHIND_STUBS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While the returned guard lives, a callee body's reads on this thread are
@@ -1071,6 +1300,34 @@ pub(crate) fn taken_reads(enabled: bool) -> TakenReads {
 /// ([`taken_reads`]).
 pub(crate) fn takes_reads() -> bool {
     TAKEN.with(std::cell::Cell::get)
+}
+
+/// While the returned guard lives, the PLT stub of a function of the file
+/// itself is asked on this thread like the function when `enabled`, the
+/// function being decompiled having the 0.2.7 outputs: which arguments it
+/// reads, and which a function reads that hands them on to the stub. The stub
+/// itself reads none, and that says nothing. An ELF library calls most of its
+/// own functions through one.
+pub(crate) fn reads_behind_stubs(enabled: bool) -> ReadsBehindStubs {
+    ReadsBehindStubs(BEHIND_STUBS.with(|layer| layer.replace(enabled)))
+}
+
+/// Whether a guard of [`reads_behind_stubs`] is in force on this thread, for a
+/// call under `convention`.
+pub(crate) fn looks_behind_stubs(convention: CallConvention) -> bool {
+    matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::Aapcs64
+    ) && BEHIND_STUBS.with(std::cell::Cell::get)
+}
+
+/// The guard of [`reads_behind_stubs`].
+pub(crate) struct ReadsBehindStubs(bool);
+
+impl Drop for ReadsBehindStubs {
+    fn drop(&mut self) {
+        BEHIND_STUBS.with(|layer| layer.set(self.0));
+    }
 }
 
 /// The guard of [`taken_reads`].
@@ -1220,9 +1477,10 @@ fn question_analysis_profile() -> crate::analysis::AnalysisProfile {
 }
 
 /// Whether the function this thread decompiles is analyzed by `Current`
-/// itself or by that of 0.2.5: one of a one-function command, or of a plan made
-/// with it. What 0.2.6 changes is not asked for here: which calls do not return
-/// by the code of the function they enter.
+/// itself or by that of 0.2.5 or 0.2.6: one of a one-function command, or of a
+/// plan made with it. What 0.2.6 and 0.2.7 change is not asked for here: which
+/// calls do not return by the code of the function they enter, and what else the
+/// graphs of Mach-O code say.
 pub(crate) fn analyzes_as_current() -> bool {
     use crate::analysis::AnalysisProfile;
     PLAN_ANALYSIS
@@ -1230,7 +1488,9 @@ pub(crate) fn analyzes_as_current() -> bool {
         .is_none_or(|analysis| {
             matches!(
                 analysis,
-                AnalysisProfile::Current | AnalysisProfile::PreOutputs026
+                AnalysisProfile::Current
+                    | AnalysisProfile::PreOutputs026
+                    | AnalysisProfile::PreOutputs027
             )
         })
 }
@@ -1269,19 +1529,22 @@ fn vector_analysis_profile() -> crate::analysis::AnalysisProfile {
 /// its plans, those with an earlier analyzer included (v74, Orbis), so that
 /// a sweep shows the same code at a pad as one function alone. A plan
 /// without semantic bit 60 is of 0.2.4 or earlier: its pads are read with
-/// the `Current` of 0.2.4, `PreOutputs025`. One without bit 89 is of 0.2.5,
-/// or of code whose graphs 0.2.6 does not change: `PreOutputs026`.
+/// the `Current` of 0.2.4, `PreOutputs025`. One without bits 88 and 89 is of
+/// 0.2.5, or of code whose graphs no later release changes: `PreOutputs026`. One
+/// with bit 89 alone is of 0.2.6: `PreOutputs027`.
 ///
 /// A later release that changes `Current` has to add a step here for the
-/// plans of 0.2.6: the analyzer of a v74 plan does not say which `Current`
+/// plans of 0.2.7: the analyzer of a v74 plan does not say which `Current`
 /// its pads were read with.
 fn landing_pad_analysis_profile() -> crate::analysis::AnalysisProfile {
     use crate::analysis::AnalysisProfile;
     let made = |outputs: &'static std::thread::LocalKey<std::cell::Cell<bool>>| {
         outputs.with(std::cell::Cell::get)
     };
-    if PLAN_ANALYSIS.with(std::cell::Cell::get).is_none() || made(&PLAN_OUTPUTS_026) {
+    if plan_has_outputs_027() {
         AnalysisProfile::Current
+    } else if made(&PLAN_OUTPUTS_026) {
+        AnalysisProfile::PreOutputs027
     } else if made(&PLAN_OUTPUTS_025) {
         AnalysisProfile::PreOutputs026
     } else {
@@ -1311,6 +1574,18 @@ pub fn body_signature(
     profile: &'static super::profile::SemanticProfile,
     callees: &dyn super::calls::CalleeSource,
 ) -> Option<BodySignature> {
+    body_signature_unless(image, entry, profile, callees, &mut |_| false)
+}
+
+/// [`body_signature`], without an answer where `known` has it already (see
+/// `pipeline::read_signature_unless`).
+fn body_signature_unless(
+    image: &Image,
+    entry: u64,
+    profile: &'static super::profile::SemanticProfile,
+    callees: &dyn super::calls::CalleeSource,
+    known: &mut dyn FnMut(&'static super::profile::SemanticProfile) -> bool,
+) -> Option<BodySignature> {
     let graph = crate::analysis::analyze_function_with_profile(
         image,
         entry,
@@ -1322,7 +1597,7 @@ pub fn body_signature(
     if graph.status != crate::analysis::AnalysisStatus::Complete {
         return None;
     }
-    super::pipeline::read_signature(graph, profile, callees)
+    super::pipeline::read_signature_unless(graph, profile, callees, known)
 }
 
 /// What the complete text `output` of the function at `entry` (or, from row
@@ -1913,6 +2188,7 @@ fn plain_reads(
     let mut reads = lifted_body_reads(ir, current, function, convention, tail_jumps, complete);
     reads.exact = complete && lifted && !reads_may_escape(&build.function, convention, tail_jumps);
     reads.may = may_read_whole(ir, complete, &build.function, convention, tail_jumps);
+    reads.opaque = unmodeled(ir);
     if let Some(proof) = proof
         && convention == CallConvention::MicrosoftX64
         && pe_register_arguments_only(&build.function, &reads)
@@ -2202,6 +2478,49 @@ fn leave_at_own_stubs(image: &Image, ir: &mut Cow<'_, crate::ir::FunctionIr>) {
     }
 }
 
+/// The code of `image`, for a look at callees under one analyzer.
+struct CalleeWords<'a> {
+    reads: &'a StoredReads,
+    image: &'a Image,
+    analysis: crate::analysis::AnalysisProfile,
+}
+
+impl CalleeWords<'_> {
+    fn answers(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(u64, crate::analysis::AnalysisProfile), bool>> {
+        let held = self.reads.never_kept.lock();
+        held.unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl super::never_kept::Code for CalleeWords<'_> {
+    fn read<'b>(&self, address: u64, buffer: &'b mut [u8]) -> Option<&'b [u8]> {
+        self.image.read_code_into(address, buffer).ok()
+    }
+
+    fn entered(&self, target: u64) -> u64 {
+        match crate::analysis::plt_own_definition(self.image, target) {
+            Some(definition) if !definition.ifunc => definition.address,
+            _ => target,
+        }
+    }
+
+    fn known(&self, entry: u64) -> Option<bool> {
+        self.answers().get(&(entry, self.analysis)).copied()
+    }
+
+    fn remember(&self, entry: u64, never: bool) {
+        // An answer that a failed read cut short is `false`, which says nothing.
+        keep(
+            &mut self.answers(),
+            MAX_CACHED,
+            (entry, self.analysis),
+            never,
+        );
+    }
+}
+
 /// Reads the words of the AArch64 code of `image`.
 fn a64_word(image: &Image) -> impl Fn(u64) -> Option<u32> + '_ {
     |address| {
@@ -2443,6 +2762,14 @@ pub struct StoredReads {
     /// What a body does with the registers beside its arguments, where the
     /// bodies above say that it does something ([`side_body`]).
     side_bodies: Mutex<HashMap<SideKey, Option<SideReads>>>,
+    /// The bodies of [`Self::body_today`].
+    today_bodies: Mutex<HashMap<SideKey, Option<BodyReads>>>,
+    /// What bodies show of their arguments for certain, and the answers of
+    /// [`Self::list_reads`], by the function and the analyzer.
+    shown_arguments: Mutex<HashMap<ShownKey, Option<Shown>>>,
+    list_answers: Mutex<HashMap<ShownKey, Option<u32>>>,
+    /// The answers of `a64_first_look::may_read`, by the function.
+    first_looks: Mutex<HashMap<u64, u8>>,
     /// The answers those bodies give together ([`StoredReads::side_registers`]).
     side_answers: Mutex<HashMap<SideKey, Option<super::entry_registers::SideRegisters>>>,
     /// The answers of [`Self::stack_arguments_end`].
@@ -2464,8 +2791,13 @@ pub struct StoredReads {
     /// (`Image::holds_no_go`).
     no_go: OnceLock<bool>,
     /// The answers of [`Self::left_by`] and of the bodies it reads.
-    left_answers: Mutex<HashMap<(u64, crate::analysis::AnalysisProfile), Left>>,
-    left_bodies: Mutex<HashMap<(u64, crate::analysis::AnalysisProfile), LeftBody>>,
+    left_answers: Mutex<HashMap<LeftKey, Left>>,
+    /// Whether a function is known not to leave the register of its result as it
+    /// is ([`Self::never_keeps_result`]).
+    never_kept: Mutex<HashMap<(u64, crate::analysis::AnalysisProfile), bool>>,
+    /// Whether a function leaves a register as it is ([`Self::keeps_registers`]).
+    register_answers: Mutex<HashMap<(u64, &'static str, crate::analysis::AnalysisProfile), bool>>,
+    left_bodies: Mutex<HashMap<LeftKey, LeftBody>>,
     /// The profiles signatures were asked under, in the order first asked.
     asked: Mutex<Vec<ProfileId>>,
     /// The image's ARM32 direct-call index (the called-starts layer),
@@ -2486,6 +2818,11 @@ pub struct StoredReads {
     exports: Mutex<Option<Option<Arc<Vec<u64>>>>>,
 }
 
+/// The key of [`StoredReads::left_answers`] and [`StoredReads::left_bodies`]:
+/// the entry, the analyzer, and whether the functions that the headers of a
+/// runtime declare without a result count as such.
+type LeftKey = (u64, crate::analysis::AnalysisProfile, bool);
+
 /// The key of [`StoredReads::x8_code`].
 type X8CodeKey = (u64, crate::analysis::AnalysisProfile, bool);
 
@@ -2497,6 +2834,9 @@ type SecondRegisterKey = (ArmEntry, crate::analysis::AnalysisProfile);
 
 /// The key of [`StoredReads::second_answers`].
 type SecondAnswerKey = (SecondRegisterKey, Discriminant<CallConvention>);
+
+/// The key of [`StoredReads::shown_arguments`] and [`StoredReads::list_answers`].
+type ShownKey = (u64, crate::analysis::AnalysisProfile);
 
 /// The key of [`StoredReads::side_bodies`], [`StoredReads::side_answers`] and
 /// [`StoredReads::stack_ends`].
@@ -2677,6 +3017,10 @@ impl StoredReads {
             x8_stores: Mutex::new(HashMap::new()),
             x8_answers: Mutex::new(HashMap::new()),
             side_bodies: Mutex::new(HashMap::new()),
+            today_bodies: Mutex::new(HashMap::new()),
+            shown_arguments: Mutex::new(HashMap::new()),
+            list_answers: Mutex::new(HashMap::new()),
+            first_looks: Mutex::new(HashMap::new()),
             side_answers: Mutex::new(HashMap::new()),
             stack_ends: Default::default(),
             a64_results: Mutex::new(None),
@@ -2686,6 +3030,8 @@ impl StoredReads {
             direct_calls: OnceLock::new(),
             no_go: OnceLock::new(),
             left_answers: Mutex::new(HashMap::new()),
+            never_kept: Mutex::new(HashMap::new()),
+            register_answers: Mutex::new(HashMap::new()),
             left_bodies: Mutex::new(HashMap::new()),
             asked: Mutex::new(Vec::new()),
             arm32_calls: Mutex::new(None),
@@ -2810,14 +3156,35 @@ impl StoredReads {
         let image = self.image()?;
         // Not held while the callee is decompiled: that may ask this
         // reader again.
-        let found = body_signature(image, entry, profile, callees).map(Arc::new);
+        // The sweep's own run of the callee, or a read for another caller, may
+        // have answered under the profile that the callee's graph selects.
+        let mut selected = None;
+        let mut known = None;
+        let analysis = signature_analysis_profile(image, profile);
+        let found = body_signature_unless(image, entry, profile, callees, &mut |chosen| {
+            if partition_of(chosen) != partition
+                || signature_analysis_profile(image, chosen) != analysis
+            {
+                return false;
+            }
+            selected = Some(chosen.id);
+            let bit = self.profile_bit(chosen.id);
+            let signatures = (self.signatures.lock()).unwrap_or_else(|error| error.into_inner());
+            known = (signatures.get(partition))
+                .and_then(|signatures| signatures.get(entry, chosen.id, bit).cloned());
+            known.is_some()
+        });
+        let found = known.unwrap_or_else(|| found.map(Arc::new));
         if image.capture_failure().is_some() || super::cancel::requested() {
             // An answer cut short by a failed read of the verified capture
             // or by cancellation is not remembered; the output it went
             // into is not kept either.
             return found;
         }
-        let profiles = [(profile.id, self.profile_bit(profile.id))];
+        let profiles: smallvec::SmallVec<[_; 2]> = std::iter::once(profile.id)
+            .chain(selected)
+            .map(|id| (id, self.profile_bit(id)))
+            .collect();
         let mut signatures = self
             .signatures
             .lock()
@@ -3840,7 +4207,8 @@ impl StoredReads {
 
     /// What the function at `entry` leaves in the integer result register
     /// (`void_callees::resolve`). `declared` says that
-    /// a callee is declared without a result, `named` that a function of the
+    /// a callee is declared without a result, by the names of a runtime too
+    /// where `runtime` is set, `named` that a function of the
     /// image has the name of one that is, and `stores` that a function writes
     /// its result through X8 and no caller reads another one. The last two say
     /// nothing of a function that makes a value for its returns. Each body
@@ -3848,7 +4216,7 @@ impl StoredReads {
     /// that the Go runtime tables list: Go has a convention of its own.
     pub(crate) fn left_by(
         &self,
-        entry: u64,
+        (entry, runtime): (u64, bool),
         declared: impl Fn(Place) -> bool,
         named: impl Fn(u64) -> bool,
         stores: impl Fn(u64) -> bool,
@@ -3866,6 +4234,7 @@ impl StoredReads {
             return Left::Unknown;
         };
         let a64 = crate::aarch64::is_aarch64(architecture);
+        let x86_64 = architecture == "x86_64";
         let go = |address: &u64| {
             image.go_call_index().is_some_and(|index| {
                 let functions = &index.table.entries;
@@ -3880,7 +4249,7 @@ impl StoredReads {
         };
         // A jump to one of these leaves the body.
         let known = |start| declared(Place::Address(start)) || named(start);
-        let key = (entry, question_analysis_profile());
+        let key = (entry, question_analysis_profile(), runtime);
         let argument = void_callees::passes_argument(convention);
         self.keep(&self.left_answers, key, || {
             let shows = |place| matches!(place, Place::Address(address) if shows(address));
@@ -3905,9 +4274,19 @@ impl StoredReads {
                 if a64 && !named(address) && void_callees::leaves_value(address, word) {
                     return OwnLeft::Value;
                 }
-                let read = || self.left_body(image, address, convention, known, kept);
+                if x86_64 && !named(address) && {
+                    let code = CalleeWords {
+                        reads: self,
+                        image,
+                        analysis: key.1,
+                    };
+                    super::never_kept::leaves_value(&code, address, known)
+                } {
+                    return OwnLeft::Value;
+                }
+                let read = || self.left_body(image, (address, runtime), convention, known, kept);
                 let body = if kept.is_empty() {
-                    self.keep(&self.left_bodies, (address, key.1), read)
+                    self.keep(&self.left_bodies, (address, key.1, runtime), read)
                 } else {
                     read()
                 };
@@ -3933,13 +4312,89 @@ impl StoredReads {
         })
     }
 
+    /// Whether a short look at the function at `entry` rules out that
+    /// [`Self::left_by`] is [`Left::Kept`] (`never_kept`). `false` says nothing.
+    pub(crate) fn never_keeps_result(&self, entry: u64) -> bool {
+        let Some(image) = self.image() else {
+            return false;
+        };
+        let architecture = &image.info.architecture;
+        let a64 = crate::aarch64::is_aarch64(architecture);
+        if !a64 && architecture != "x86_64" {
+            return false;
+        }
+        let code = CalleeWords {
+            reads: self,
+            image,
+            analysis: question_analysis_profile(),
+        };
+        let entry = super::never_kept::Code::entered(&code, entry);
+        super::never_kept::never_keeps(&code, a64, entry)
+    }
+
+    /// Which of the registers `asked` the function at `entry` leaves as they are
+    /// (`CalleeSource::keeps_registers`), by the walk of [`Self::left_by`]: a
+    /// body that is not read completely, a function that is not in the image,
+    /// and more bodies than the walk takes say of none that it is kept.
+    pub(crate) fn keeps_registers(&self, entry: u64, asked: u32) -> u32 {
+        let Some(image) = self.image() else {
+            return 0;
+        };
+        let (format, architecture) = (&image.info.format, &image.info.architecture);
+        let candidates = crate::callee_effects::candidates(architecture, format);
+        let Some(convention) = super::calls::convention_for_image(format, architecture) else {
+            return 0;
+        };
+        let go = image.go_call_index();
+        let go = |address: &u64| {
+            go.is_some_and(|index| {
+                let functions = &index.table.entries;
+                let found = functions.binary_search_by_key(address, |function| function.address);
+                found.is_ok()
+            })
+        };
+        let analysis = question_analysis_profile();
+        let keeps = |register: &'static str| {
+            let body = |place, kept: &BTreeSet<Place>| {
+                let Place::Address(address) = place else {
+                    return OwnLeft::Unknown;
+                };
+                let address = match crate::analysis::plt_own_definition(image, address) {
+                    Some(definition) if !definition.ifunc => definition.address,
+                    _ => address,
+                };
+                if go(&address) {
+                    return OwnLeft::Unknown;
+                }
+                let read = self.lifted.read(image, address, None, LIMITS, analysis);
+                let Some(read) = read else {
+                    return OwnLeft::Unknown;
+                };
+                let mut ir = Cow::Borrowed(&read.ir);
+                leave_at_own_stubs(image, &mut ir);
+                void_callees::left_in(&ir, read.whole(), register, kept)
+            };
+            let left = void_callees::resolve(Place::Address(entry), false, |_| false, body);
+            left == Left::Kept
+        };
+        let mut kept = 0;
+        for (at, &register) in candidates.iter().enumerate() {
+            if asked & 1 << at != 0 && !convention.preserves_register(register) {
+                let key = (entry, register, analysis);
+                kept |= u32::from(self.keep(&self.register_answers, key, || keeps(register))) << at;
+            }
+        }
+        kept
+    }
+
     /// What one body leaves in the result registers of `convention`. A jump to
     /// a function that `leaves` names goes out of the body, and the functions
-    /// `kept` names keep the register.
+    /// `kept` names keep the register. With `runtime`, which the outputs of
+    /// 0.2.7 set, every tail jump does.
     fn left_body(
         &self,
         image: &Image,
-        entry: u64,
+        (entry, runtime): (u64, bool),
         convention: CallConvention,
         leaves: impl Fn(u64) -> bool,
         kept: &BTreeSet<Place>,
@@ -3955,6 +4410,10 @@ impl StoredReads {
         let mut ir = Cow::Borrowed(&read.ir);
         leave_at_own_stubs(image, &mut ir);
         void_callees::leave_at(&mut ir, leaves);
+        if runtime {
+            let jumps = super::pipeline::GraphSideInfo::tail_jumps_of(read.graph());
+            void_callees::leave_by(&mut ir, &jumps);
+        }
         let left = void_callees::own_left(&ir, read.whole(), convention, kept);
         LeftBody {
             makes: void_callees::makes_result(&ir, convention),
@@ -4313,13 +4772,151 @@ impl StoredReads {
     /// given only when it is exact ([`BodyReads::exact`], nothing handed
     /// on): the caller then passes no argument at all.
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
-        let mask = resolve_reads(entry, |address| self.body(address, convention))?;
+        let mask = resolve_reads(entry, |address| self.body_or_behind(address, convention))?;
         if mask == 0 && convention == CallConvention::Aapcs32 {
             return (resolve_exact_reads(entry, |address| self.body(address, convention))
                 == Some(0))
             .then_some(0);
         }
         Some(mask)
+    }
+
+    /// [`Self::body`], or for a stub that of the function behind it
+    /// ([`Self::behind_stub`]). Such a function reads what it moves to another
+    /// place, too: no compiler moves what is no parameter. What a jump to another
+    /// stub hands on is counted with the rest.
+    fn body_or_behind(&self, address: u64, convention: CallConvention) -> Option<BodyReads> {
+        let behind = self.behind_stub(address, convention);
+        let stub = behind.is_some();
+        let mut body = match behind {
+            Some((_, body)) => body,
+            None => self.body(address, convention)?,
+        };
+        for (to, handed, moved) in std::mem::take(&mut body.into_jumps) {
+            if to != address && self.behind_stub(to, convention).is_some() {
+                body.forwarded.push((to, handed));
+                body.moved |= moved;
+            }
+        }
+        if stub {
+            body.direct = body.direct & !body.rest | body.moved;
+        }
+        Some(body)
+    }
+
+    /// The arguments of the function at `entry` that ARM64 code shows for certain
+    /// (`CalleeSource::list_reads`): those of its own body, and those that it hands
+    /// on as they came to a function that shows them. The code is only read whole
+    /// where a look at its beginning leaves one of `wanted` open.
+    pub(crate) fn list_reads(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        wanted: u32,
+        names: &dyn CalleeSource,
+    ) -> Option<u32> {
+        if convention != CallConvention::Aapcs64 {
+            return None;
+        }
+        let image = self.image()?;
+        let may = u32::from(self.keep(&self.first_looks, entry, || {
+            a64_first_look::may_read(image, entry)
+        }));
+        if may & wanted == 0 {
+            return None;
+        }
+        let read = self.keep(
+            &self.list_answers,
+            (entry, question_analysis_profile()),
+            || {
+                resolve_reads(entry, |address| {
+                    let shown = self.shown_by_body(address, convention, names)?;
+                    Some(BodyReads {
+                        direct: shown.read,
+                        forwarded: shown.handed,
+                        ..BodyReads::default()
+                    })
+                })
+            },
+        )?;
+        Some(read & may)
+    }
+
+    /// What one body shows, or the one behind a PLT stub ([`Self::behind_stub`]).
+    /// The body ends where the text of the function does ([`own_body`]).
+    fn shown_by_body(
+        &self,
+        address: u64,
+        convention: CallConvention,
+        names: &dyn CalleeSource,
+    ) -> Option<Shown> {
+        let image = self.image()?;
+        let address = match crate::analysis::plt_own_definition(image, address) {
+            Some(definition) if definition.ifunc || definition.weak => return None,
+            Some(definition) => definition.address,
+            None => address,
+        };
+        let analysis = question_analysis_profile();
+        self.keep(&self.shown_arguments, (address, analysis), || {
+            let read = self.lifted.read(image, address, None, LIMITS, analysis)?;
+            let options = super::pipeline::build_options(read.profile);
+            let (ir, build, jumps) = own_body(&read, &options, names)?;
+            let function = &build.function;
+            let reads = lifted_body_reads(&ir, None, function, convention, &jumps, read.whole());
+            Some(shown_arguments::of_body(
+                function, convention, &jumps, &reads,
+            ))
+        })
+    }
+
+    /// The function of the file whose PLT stub is at `address`, and what its body
+    /// reads, where the function being decompiled takes that
+    /// ([`reads_behind_stubs`]). Another file can replace the function when the
+    /// program is loaded, and the answer is for the one that is there. None for
+    /// - a weak definition, which is there to be replaced,
+    /// - an IFUNC, whose code only chooses a function,
+    /// - a function with a variable argument list ([`BodyReads::variadic`]), which
+    ///   does not show all that it is given.
+    fn behind_stub(&self, address: u64, convention: CallConvention) -> Option<(u64, BodyReads)> {
+        if !looks_behind_stubs(convention) {
+            return None;
+        }
+        let definition = crate::analysis::plt_own_definition(self.image()?, address)?;
+        if definition.ifunc || definition.weak {
+            return None;
+        }
+        let mut body = self.body(definition.address, convention)?;
+        if body.opaque
+            && let Some(today) = self.body_today(definition.address, convention)
+        {
+            body.join(today);
+        }
+        (!body.variadic).then_some((definition.address, body))
+    }
+
+    /// What a body reads in the lift of today, where it has an instruction that
+    /// the older one of [`Self::body`] does not know: `mbedtls_aesce_crypt_ecb`
+    /// stores its result through X3 behind `aese v0.16b, v1.16b`.
+    fn body_today(&self, entry: u64, convention: CallConvention) -> Option<BodyReads> {
+        let analysis = question_analysis_profile();
+        let key = (entry, std::mem::discriminant(&convention), analysis);
+        let reads = self.keep(&self.today_bodies, key, || {
+            let read = self
+                .lifted
+                .read(self.image()?, entry, None, LIMITS, analysis)?;
+            let options = super::pipeline::build_options(read.profile);
+            let build = ssa_build::build(&read.ir, &options).ok()?;
+            let tail_jumps = super::pipeline::GraphSideInfo::tail_jumps_of(read.graph());
+            Some(lifted_body_reads(
+                &read.ir,
+                None,
+                &build.function,
+                convention,
+                &tail_jumps,
+                read.whole(),
+            ))
+        });
+        reads.map(with_taken)
     }
 
     /// Whether the function at `entry` reads the argument register at `place`
@@ -4337,12 +4934,14 @@ impl StoredReads {
                 .unwrap_or_else(|error| error.into_inner())
         };
         let wanted = u8::MAX.checked_shl(place as u32).unwrap_or(0);
-        let key = (entry, std::mem::discriminant(&convention), wanted);
+        let behind = self.behind_stub(entry, convention);
+        let code = behind.map_or(entry, |(code, _)| code);
+        let key = (code, std::mem::discriminant(&convention), wanted);
         let first = known().get(&key).copied();
         let first = first.unwrap_or_else(|| {
             let first = self
                 .image()
-                .is_some_and(|image| super::first_reads::reads(image, entry, convention, wanted));
+                .is_some_and(|image| super::first_reads::reads(image, code, convention, wanted));
             let mut known = known();
             keep(&mut known, MAX_CACHED, key, first);
             first
@@ -4694,6 +5293,71 @@ pub fn resolve_closed(
         &mut body,
         &mut import_reads,
     )
+}
+
+/// The body of a function as its own text has it, and its tail calls: a jump to a
+/// function that `names` has ends the body (`tailcall`), unless `calls::prepare`
+/// finds no tail call there. Then the code behind it is part of the body, as in
+/// `pipeline::native`. A tail call under Go's convention is not among them, for it
+/// hands on other registers. `None` where the body cannot be built.
+fn own_body<'a>(
+    read: &'a super::lifted_callees::Lifted,
+    options: &BuildOptions,
+    names: &dyn CalleeSource,
+) -> Option<(Cow<'a, crate::ir::FunctionIr>, ssa_build::Build, Vec<u64>)> {
+    let (graph, profile) = (read.graph(), read.profile);
+    let known = super::pipeline::GraphSideInfo::tail_jumps_of(graph);
+    // The starts whose jump is no tail call. Each round adds one at least.
+    let mut kept = Vec::new();
+    loop {
+        let starts = tailcall::tail_starts(&read.ir, names, &kept, None);
+        let mut ir = Cow::Borrowed(&read.ir);
+        if !starts.is_empty() {
+            tailcall::leave_out(ir.to_mut(), &starts);
+        }
+        let build = ssa_build::build(&ir, options).ok()?;
+        if starts.is_empty() {
+            return Some((ir, build, known));
+        }
+        let side = super::pipeline::GraphSideInfo {
+            format: graph.format.clone(),
+            architecture: graph.architecture.clone(),
+            tail_jumps: known.clone(),
+            tail_targets: starts,
+            ..Default::default()
+        };
+        let mut prepared = build.function.clone();
+        super::calls::prepare_with(
+            &mut prepared,
+            Some(&side),
+            read.ir.schema_version,
+            profile.has_repeated_tail_jumps(),
+            profile.has_mixed_tail_jumps(),
+            profile.has_arm32_apcs_frames(),
+            profile.has_outputs_025_later(),
+        );
+        let refused = super::calls::refused_tail_targets(&prepared, Some(&side));
+        if refused.is_empty() {
+            let out = build.function.blocks.iter().filter_map(|block| {
+                let Terminator::Unrecovered {
+                    target: Some(destination),
+                    ..
+                } = block.term
+                else {
+                    return None;
+                };
+                let known = side.tail_targets.binary_search(&destination).is_ok()
+                    && names.start(destination) == Some(super::calls::Start::Function);
+                let last = (block.first_insn + block.insn_count).checked_sub(1)?;
+                known.then(|| build.function.insns.get(last as usize))?
+            });
+            let jumps = out.map(|jump| jump.address).chain(known).collect();
+            return Some((ir, build, jumps));
+        }
+        kept.extend(refused);
+        kept.sort_unstable();
+        kept.dedup();
+    }
 }
 
 /// The argument registers the function at `entry` reads, following what

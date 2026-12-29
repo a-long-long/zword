@@ -15,6 +15,7 @@ use crate::ssa::{
     DefinitionOrigin, EffectBindings, FunctionSsa, SSA_SCHEMA_VERSION, SsaBlock, SsaStatus,
     Variable,
 };
+mod a64_first_look;
 pub mod abi;
 #[cfg(test)]
 mod argument_slots_tests;
@@ -69,6 +70,8 @@ pub mod condense_status;
 pub mod conditions;
 pub mod confidence;
 #[cfg(test)]
+mod copied_results_tests;
+#[cfg(test)]
 mod cxx_runtime_tests;
 mod darwin_stack_check;
 #[cfg(test)]
@@ -83,6 +86,7 @@ mod divide_facts;
 #[cfg(test)]
 mod divide_tests;
 pub mod dom;
+pub(crate) mod dos_results;
 mod elf_i386_words;
 pub(crate) mod elf_plt_exports;
 pub mod emit;
@@ -135,9 +139,14 @@ pub(crate) mod i386_pushes;
 mod i386_pushes_tests;
 pub mod id_hash;
 pub mod inferred_types;
+#[cfg(test)]
+mod inside_frame_tests;
 pub(crate) mod itanium_names;
 #[cfg(test)]
 mod kept_lanes_tests;
+#[cfg(test)]
+mod kept_rax_tests;
+mod kept_registers;
 mod left_floats;
 #[cfg(test)]
 mod left_floats_tests;
@@ -169,10 +178,14 @@ pub mod narrow_args;
 pub(crate) mod narrow_results;
 #[cfg(test)]
 mod narrow_results_tests;
+mod never_kept;
 mod no_convention;
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;
+mod one_path_results;
+#[cfg(test)]
+mod one_path_results_tests;
 pub mod origin;
 mod outlined;
 pub(crate) mod overwritten;
@@ -228,6 +241,7 @@ mod shared_results_cpus_tests;
 mod shared_returns_tests;
 #[cfg(test)]
 mod shared_void_exit_tests;
+mod shown_arguments;
 mod side_look;
 pub mod simplify;
 #[cfg(test)]
@@ -276,6 +290,8 @@ mod variable_names_tests;
 pub(crate) mod void_callees;
 #[cfg(test)]
 mod wide_operand_text_tests;
+#[cfg(test)]
+mod wide_results_tests;
 #[cfg(test)]
 mod win64_float_call_tests;
 #[cfg(test)]
@@ -1086,6 +1102,8 @@ fn render_instructions(
                         FlagRule::X86Decrement => "x86_dec_flags",
                         FlagRule::X86Shift => "x86_shift_flags",
                         FlagRule::X86SignedMultiply => "x86_imul_flags",
+                        FlagRule::X86UnsignedMultiply => "x86_mul_flags",
+                        FlagRule::X86Undefined => "x86_undefined_flags",
                         FlagRule::X86Rotate => "x86_rotate_flags",
                         FlagRule::X86Andn => "x86_andn_flags",
                         FlagRule::X86Blsi => "x86_blsi_flags",
@@ -1180,9 +1198,7 @@ fn render_instructions(
                     *ia32,
                 ),
                 // Profile bit 60 only, which no legacy profile has.
-                Effect::X86Divide { ia32: true, .. }
-                | Effect::X86WideMultiply { ia32: true, .. }
-                | Effect::X86String { ia32: true, .. }
+                Effect::X86String { ia32: true, .. }
                 | Effect::X86LoadAh { ia32: true, .. }
                 | Effect::X86CompareExchange { ia32: true, .. } => {
                     output.result.unknown(
@@ -1628,7 +1644,10 @@ fn render_instructions(
                     // IR schema 33 only, which the legacy renderer never reads.
                     X86SystemOp::FastFail
                     | X86SystemOp::WindowsSystemCall
-                    | X86SystemOp::LinuxSystemCall => {
+                    | X86SystemOp::LinuxSystemCall
+                    | X86SystemOp::DosInterrupt { .. }
+                    | X86SystemOp::DosString { .. }
+                    | X86SystemOp::DosExit { .. } => {
                         output.result.unknown(
                             Some(instruction.address),
                             "IR schema 33 effect outside the legacy renderer",
@@ -1839,6 +1858,7 @@ fn import_annotation(transfer: &crate::pe_import_calls::PeImportTransfer) -> Str
     let table = match target.table {
         PeImportTable::Ordinary => "PE import",
         PeImportTable::DelayLoad => "PE delay import",
+        PeImportTable::DosProgram => return String::new(),
         PeImportTable::NeRelocation => {
             if target.library.text.is_empty() {
                 return format!(
@@ -1956,7 +1976,7 @@ fn continuation(
             && matches!(
                 effect,
                 Effect::X86System {
-                    op: X86SystemOp::Breakpoint | X86SystemOp::Halt
+                    op: X86SystemOp::Breakpoint | X86SystemOp::Halt | X86SystemOp::DosExit { .. }
                 }
             ))
     }) {

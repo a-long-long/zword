@@ -32,7 +32,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"ZWRFV001";
 const MAX_VIEW_BYTES: u64 = 64 * 1024;
-const MAX_VIEW_SEGMENTS: usize = 64;
+pub(crate) const MAX_VIEW_SEGMENTS: usize = 64;
 const MAX_VIEW_ENTRIES: usize = 256;
 /// Largest firmware input read into memory.
 pub const MAX_FIRMWARE_BYTES: u64 = 512 * 1024 * 1024;
@@ -62,7 +62,7 @@ pub struct RawFirmwareView {
     /// `inferred`, `user_supplied`, or `declared` (embedded Mach-O).
     pub base_state: String,
     pub base_confidence: String,
-    /// `inferred_layout` or `declared`.
+    /// `inferred_layout`, `declared`, or `user_supplied` ([`CodeRange`]).
     pub layout_state: String,
     pub segments: Vec<ViewSegment>,
     /// Entry points besides `entry`: exception vectors and addresses the
@@ -76,9 +76,30 @@ pub struct RawFirmwareView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abi: Option<String>,
     /// The console whose memory map and rules the image follows (`gba`,
-    /// see `crate::gba_view`); absent from every other view.
+    /// see `crate::gba_view`), or `mz` for a DOS .COM program
+    /// (`crate::dos_view`); absent from every other view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// The Intel HEX, S-record or UF2 file the bytes and their addresses come
+    /// from; the parent then holds the bytes alone. Absent from every other
+    /// view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerFile>,
+}
+
+/// See [`RawFirmwareView::container`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerFile {
+    /// `intel_hex`, `s_record` or `uf2`.
+    pub format: String,
+    pub binary_id: String,
+    /// `user_supplied`, `uf2_family` or `inferred`.
+    pub processor_basis: String,
+    /// What the processor was inferred from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processor_evidence: Option<String>,
+    /// How many separate address ranges the file has.
+    pub ranges: usize,
 }
 
 impl RawFirmwareView {
@@ -93,6 +114,11 @@ impl RawFirmwareView {
             "a raw firmware segment extends beyond its parent"
         );
         Ok(length)
+    }
+
+    /// Whether this is a view of a DOS .COM program (`crate::dos_view`).
+    pub(crate) fn is_dos_com(&self) -> bool {
+        self.platform.as_deref() == Some(crate::mz::FORMAT)
     }
 
     /// Whether this is a view of a Game Boy Advance ROM.
@@ -144,9 +170,12 @@ fn validate_view(view: &RawFirmwareView) -> Result<()> {
             .all(|byte| !byte.is_ascii_uppercase()),
         "noncanonical raw firmware view digest"
     );
+    if let Some(container) = &view.container {
+        store::validate_binary_id(&container.binary_id)?;
+    }
     let m68k = crate::m68k::is_m68k(&view.architecture);
     ensure!(
-        matches!(view.architecture.as_str(), "aarch64" | "arm") || m68k,
+        matches!(view.architecture.as_str(), "aarch64" | "arm") || m68k || view.is_dos_com(),
         "raw firmware view architecture must be aarch64, arm, m68k or m68020"
     );
     ensure!(
@@ -154,8 +183,11 @@ fn validate_view(view: &RawFirmwareView) -> Result<()> {
         "raw firmware view entries need a 68000-family architecture"
     );
     ensure!(
-        view.platform.is_none() || view.is_gba() && view.architecture == "arm",
-        "raw firmware view platform must be gba with the arm architecture"
+        view.platform.is_none()
+            || view.is_gba() && view.architecture == "arm"
+            || view.is_dos_com() && crate::dos_view::valid(view),
+        "raw firmware view platform must be gba with the arm architecture, or mz with the layout \
+         of a DOS .COM program"
     );
     ensure!(
         view.entries
@@ -693,6 +725,90 @@ pub struct SelectOptions {
     pub child: Option<usize>,
     /// IV+key text; cleared on drop and redacted from Debug.
     pub iv_key: Option<SecretText>,
+    /// Where the code is, by the user's word; empty to infer it.
+    pub code: Vec<CodeRange>,
+}
+
+/// Addresses of code the user states, the end not included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+const USER_LAYOUT: &str = "user_supplied";
+
+/// The segments of an image of `size` bytes at `base` whose code is in `code`:
+/// one for each range, and one for each stretch between them, which is data.
+/// Ranges that touch are one, so the order and the cuts of the same statement
+/// make no other view.
+fn user_layout(
+    code: &[CodeRange],
+    architecture: RawArch,
+    base: u64,
+    size: u64,
+) -> Result<Vec<iboot::RawSegment>> {
+    let alignment = match architecture {
+        RawArch::Aarch64 => 4,
+        RawArch::Arm32 => 2,
+    };
+    let image_end = base
+        .checked_add(size)
+        .context("the image does not fit in the address space at this base")?;
+    let mut code = code.to_vec();
+    code.sort_by_key(|range| (range.start, range.end));
+    let mut joined: Vec<CodeRange> = Vec::new();
+    for range in code {
+        let CodeRange { start, end } = range;
+        let text = format!("--code 0x{start:x}:0x{end:x}");
+        ensure!(start != end, "{text} is empty");
+        ensure!(
+            start < end,
+            "{text} ends before it starts; write START:END, the end not included"
+        );
+        ensure!(
+            start.is_multiple_of(alignment) && end.is_multiple_of(alignment),
+            "{text} is not aligned: both addresses must be multiples of {alignment} \
+             (Thumb code is named by its even address)"
+        );
+        ensure!(
+            base <= start && end <= image_end,
+            "{text} is outside the image, which is at 0x{base:x}:0x{image_end:x}"
+        );
+        match joined.last_mut() {
+            Some(last) if start < last.end => {
+                bail!("{text} overlaps --code 0x{:x}:0x{:x}", last.start, last.end)
+            }
+            Some(last) if start == last.end => last.end = end,
+            _ => joined.push(range),
+        }
+    }
+    let mut segments = Vec::new();
+    let mut segment = |start: u64, end: u64, executable: bool| {
+        if start < end {
+            segments.push(iboot::RawSegment {
+                name: if executable { "code" } else { "data" }.to_owned(),
+                offset: start - base,
+                size: end - start,
+                executable,
+                writable: !executable,
+            });
+        }
+    };
+    let mut at = base;
+    for range in joined {
+        segment(at, range.start, false);
+        segment(range.start, range.end, true);
+        at = range.end;
+    }
+    segment(at, image_end, false);
+    ensure!(
+        segments.len() <= MAX_VIEW_SEGMENTS,
+        "too many --code ranges: with the data between them they make {} segments, and a view \
+         holds {MAX_VIEW_SEGMENTS}",
+        segments.len()
+    );
+    Ok(segments)
 }
 
 /// Pin a firmware image (or one SEP child) for native analysis. Returns
@@ -751,6 +867,10 @@ pub fn select(
                     &mut report,
                 )?
             } else {
+                ensure!(
+                    options.code.is_empty(),
+                    "child {index} declares its own segments: --code does not apply to it"
+                );
                 let architecture = options
                     .arch
                     .map(RawArch::name)
@@ -785,6 +905,7 @@ pub fn select(
                     entries: Vec::new(),
                     abi: None,
                     platform: None,
+                    container: None,
                     base_state: if declared { "declared" } else { "app_table" }.to_owned(),
                     base_confidence: if declared { "declared" } else { "table" }.to_owned(),
                     layout_state: "declared".to_owned(),
@@ -804,7 +925,15 @@ pub fn select(
             &mut report,
         )?,
     };
-    publish_view(root, view, report)
+    let code_ranges = view.layout_state != "declared";
+    let mut published = publish_view(root, view, report)?;
+    if code_ranges {
+        published.2["next_steps"][1] = json!(
+            "The load base and code/data layout are labelled in the view; rerun with --base or \
+             --code START:END (repeat for several) to state them."
+        );
+    }
+    Ok(published)
 }
 
 pub(crate) fn publish_view(
@@ -825,7 +954,7 @@ pub(crate) fn publish_view(
     Ok((snapshot, view, report))
 }
 
-fn raw_view(
+pub(crate) fn raw_view(
     bytes: &[u8],
     backing_id: &str,
     backing_offset: u64,
@@ -844,8 +973,19 @@ fn raw_view(
         )
     })?;
     let layout = inspection.layout.clone().context("no layout")?;
-    let segments = layout
-        .segments
+    let (layout_state, layout_segments) = if options.code.is_empty() {
+        (layout.state, layout.segments.clone())
+    } else {
+        let size = bytes.len() as u64;
+        let segments = user_layout(&options.code, architecture, base, size)?;
+        (USER_LAYOUT, segments)
+    };
+    let is_code = |address: u64| {
+        layout_segments.iter().any(|segment| {
+            segment.executable && (segment.offset..segment.offset + segment.size).contains(&address)
+        })
+    };
+    let segments: Vec<ViewSegment> = layout_segments
         .iter()
         .filter(|segment| segment.size != 0)
         .map(|segment| ViewSegment {
@@ -863,21 +1003,45 @@ fn raw_view(
         parent_binary_id: backing_id.to_owned(),
         label,
         architecture: architecture.name().to_owned(),
-        entry: Some(base),
+        // The first byte, unless the user says that no code is there.
+        entry: is_code(0).then_some(base),
         entry_mode: None,
         base: Some(base),
         entries: Vec::new(),
         abi: None,
         platform: None,
+        container: None,
         base_state: inspection.base.state.to_owned(),
         base_confidence: inspection.base.confidence.to_owned(),
-        layout_state: layout.state.to_owned(),
+        layout_state: layout_state.to_owned(),
         segments,
     };
     report["base"] = serde_json::to_value(&inspection.base)?;
-    report["layout"] = serde_json::to_value(&layout)?;
+    report["layout"] = if options.code.is_empty() {
+        serde_json::to_value(&layout)?
+    } else {
+        json!({"state": layout_state, "segments": layout_segments})
+    };
     report["banner"] = serde_json::to_value(&inspection.banner)?;
     Ok(view)
+}
+
+/// The rules for the first two words of a vector table that hold wherever the
+/// image is.
+pub(crate) fn check_cortex_m_vectors(initial_sp: u32, reset_vector: u32) -> Result<()> {
+    ensure!(
+        initial_sp != 0,
+        "invalid Cortex-M initial stack pointer 0x{initial_sp:08x}: it is zero"
+    );
+    ensure!(
+        initial_sp.is_multiple_of(4),
+        "invalid Cortex-M initial stack pointer 0x{initial_sp:08x}: it is not 4-byte aligned"
+    );
+    ensure!(
+        reset_vector & 1 != 0,
+        "Cortex-M reset vector 0x{reset_vector:08x} is missing the Thumb bit"
+    );
+    Ok(())
 }
 
 /// Inspect an explicitly selected little-endian Cortex-M dump. When selecting,
@@ -894,18 +1058,7 @@ pub(crate) fn cortex_m(bytes: &[u8], base: u64, selection: Option<(&Path, &str)>
         base.is_multiple_of(4) && base.checked_add(size).is_some_and(|end| end <= 1 << 32),
         "Cortex-M flash mapping needs a word-aligned base and must fit in the 32-bit address space"
     );
-    ensure!(
-        initial_sp != 0,
-        "invalid Cortex-M initial stack pointer 0x{initial_sp:08x}: it is zero"
-    );
-    ensure!(
-        initial_sp.is_multiple_of(4),
-        "invalid Cortex-M initial stack pointer 0x{initial_sp:08x}: it is not 4-byte aligned"
-    );
-    ensure!(
-        reset_vector & 1 != 0,
-        "Cortex-M reset vector 0x{reset_vector:08x} is missing the Thumb bit"
-    );
+    check_cortex_m_vectors(initial_sp, reset_vector)?;
     ensure!(
         entry >= base + 8 && entry + 2 <= base + size,
         "Cortex-M reset handler 0x{entry:x} is outside the mapped flash payload [0x{:x}, 0x{:x}); check --base",
@@ -953,6 +1106,7 @@ pub(crate) fn cortex_m(bytes: &[u8], base: u64, selection: Option<(&Path, &str)>
         entries: Vec::new(),
         abi: None,
         platform: None,
+        container: None,
     };
     Ok(publish_view(root, view, report)?.2)
 }
@@ -966,6 +1120,8 @@ pub(crate) struct M68kOptions<'a> {
     pub entries: &'a [u64],
     /// The image starts with the exception vector table.
     pub vectors: bool,
+    /// What the same file maps above the image, in address order.
+    pub others: &'a [ViewSegment],
 }
 
 /// The first bytes of `path` hold a Sega Mega Drive / Genesis ROM header.
@@ -992,6 +1148,21 @@ pub(crate) fn m68k(
     abi: crate::m68k::Abi,
     selection: Option<(&Path, &str)>,
 ) -> Result<Value> {
+    let parent = selection.map_or("", |(_, id)| id);
+    let (report, view) = m68k_view(bytes, options, abi, parent)?;
+    Ok(match selection {
+        Some((root, _)) => publish_view(root, view, report)?.2,
+        None => report,
+    })
+}
+
+/// The report and the view of [`m68k`]; the view is not stored.
+pub(crate) fn m68k_view(
+    bytes: &[u8],
+    options: Option<&M68kOptions<'_>>,
+    abi: crate::m68k::Abi,
+    parent_id: &str,
+) -> Result<(Value, RawFirmwareView)> {
     use crate::m68k::{Cpu, MEGA_DRIVE_HEADER, MEGA_DRIVE_HEADER_END, VECTOR_TABLE_BYTES};
     let size = bytes.len() as u64;
     let mega_drive = crate::m68k::is_mega_drive(bytes)
@@ -1001,6 +1172,7 @@ pub(crate) fn m68k(
         base: 0,
         entries: &[],
         vectors: true,
+        others: &[],
     };
     let options = match options {
         Some(options) => options,
@@ -1027,11 +1199,16 @@ pub(crate) fn m68k(
         (false, false) => 0,
     };
     ensure!(
-        size > code_start,
+        size > code_start || size == code_start && !options.others.is_empty(),
         "the image ends within its exception vector table or ROM header"
     );
     let is_code = |address: u64| {
-        address.is_multiple_of(2) && address >= base + code_start && address + 2 <= base + size
+        let within = |start: u64, end: u64| address >= start && address + 2 <= end;
+        address.is_multiple_of(2)
+            && (within(base + code_start, base + size)
+                || options.others.iter().any(|other| {
+                    other.executable && within(other.address, other.address + other.memory_size)
+                }))
     };
     let mut report = json!({
         "status": "complete",
@@ -1127,9 +1304,6 @@ pub(crate) fn m68k(
         details["rom_header"] = header;
     }
     report["m68k"] = details;
-    let Some((root, parent_id)) = selection else {
-        return Ok(report);
-    };
     let mut segments = Vec::new();
     let mut segment = |name: &str, start: u64, end: u64, executable: bool| {
         if end > start {
@@ -1161,6 +1335,7 @@ pub(crate) fn m68k(
         size,
         true,
     );
+    segments.extend_from_slice(options.others);
     let view = RawFirmwareView {
         version: 1,
         parent_binary_id: parent_id.to_ascii_lowercase(),
@@ -1195,14 +1370,18 @@ pub(crate) fn m68k(
         entries,
         abi: (abi != crate::m68k::Abi::None).then(|| abi.name().to_owned()),
         platform: None,
+        container: None,
     };
-    Ok(publish_view(root, view, report)?.2)
+    Ok((report, view))
 }
 
 /// Warnings an analysis of a view must carry: what was inferred.
 pub(crate) fn view_warnings(view: &RawFirmwareView) -> Vec<String> {
     if view.is_gba() {
         return crate::gba_view::warnings(view);
+    }
+    if view.is_dos_com() {
+        return crate::dos_view::warnings();
     }
     let mut warnings = Vec::new();
     if view.base_state != "declared" {
@@ -1212,6 +1391,24 @@ pub(crate) fn view_warnings(view: &RawFirmwareView) -> Vec<String> {
             view.base_state,
             view.base_confidence
         ));
+    }
+    if let Some(container) = &view.container {
+        if container.processor_basis == "inferred" {
+            warnings.push(format!(
+                "the processor is inferred, the file does not name it: {}",
+                container
+                    .processor_evidence
+                    .as_deref()
+                    .unwrap_or("no evidence recorded")
+            ));
+        }
+        if container.ranges > 1 {
+            warnings.push(format!(
+                "the file has {} separate address ranges; it has no bytes between them, and \
+                 nothing is mapped there",
+                container.ranges
+            ));
+        }
     }
     if view.layout_state == "flat_flash" {
         warnings.push(
@@ -1223,6 +1420,12 @@ pub(crate) fn view_warnings(view: &RawFirmwareView) -> Vec<String> {
             "raw 68000-family image: executable ranges hold data as well as code; functions \
              start only at the entry, exception vectors, user-given addresses and direct call \
              targets, and no calling convention is assumed"
+                .to_owned(),
+        );
+    } else if view.layout_state == USER_LAYOUT {
+        warnings.push(
+            "raw firmware view: the code ranges are supplied by the user; everything outside \
+             them is taken for data"
                 .to_owned(),
         );
     } else if view.layout_state != "declared" {
@@ -1251,6 +1454,7 @@ mod tests {
             entries: Vec::new(),
             abi: None,
             platform: None,
+            container: None,
             base_state: "inferred".into(),
             base_confidence: "high".into(),
             layout_state: "inferred_layout".into(),
@@ -1441,6 +1645,7 @@ mod tests {
                 arch: Some(RawArch::Aarch64),
                 child: None,
                 iv_key: Some(SecretText::from(iv_key)),
+                code: Vec::new(),
             },
         )?;
         assert_eq!(report["plaintext_child"]["binary_id"], child);

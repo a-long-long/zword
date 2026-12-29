@@ -272,10 +272,7 @@ pub(super) fn settle_used_result(function: &mut Function) {
         };
         match super::emit::returned_at(function, values) {
             Some((RetLoc::Integer(_), value)) if used_itself(function, value) => {
-                // The address of the return itself.
-                let last = (block.first_insn + block.insn_count).checked_sub(1);
-                let last = last.and_then(|last| function.insns.get(last as usize));
-                returns.push(last.map_or(block.start, |insn| insn.address));
+                returns.push(return_address(function, block));
             }
             Some(_) => return,
             None => {}
@@ -284,7 +281,21 @@ pub(super) fn settle_used_result(function: &mut Function) {
     let Some(&first) = returns.iter().min() else {
         return;
     };
-    super::m68k_results::add_issue(function, IssueKind::UsedResultNotProven, first);
+    report_returns(function, IssueKind::UsedResultNotProven, &[first]);
+}
+
+/// The address of the last instruction of `block`: that of its return.
+pub(super) fn return_address(function: &Function, block: &super::hir::Block) -> u64 {
+    let last = (block.first_insn + block.insn_count).checked_sub(1);
+    let last = last.and_then(|last| function.insns.get(last as usize));
+    last.map_or(block.start, |insn| insn.address)
+}
+
+/// Makes `function` partial for what `kind` says of its returns at `addresses`.
+pub(super) fn report_returns(function: &mut Function, kind: IssueKind, addresses: &[u64]) {
+    for &address in addresses {
+        super::m68k_results::add_issue(function, kind, address);
+    }
     function
         .issues
         .sort_by_key(|issue| (issue.kind, issue.address));

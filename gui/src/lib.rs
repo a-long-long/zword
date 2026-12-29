@@ -28,6 +28,7 @@ pub mod model;
 mod overview;
 mod pane_layout;
 pub mod paths;
+pub mod pseudo_file;
 #[cfg(feature = "qa")]
 pub mod qa_script;
 mod quick_open;

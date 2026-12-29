@@ -35,6 +35,7 @@
 //! that assumption in its evidence.
 
 use std::collections::BTreeSet;
+use std::ops::Deref;
 
 use iced_x86::{
     Code, FlowControl, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
@@ -570,7 +571,7 @@ enum Abstract {
 pub(super) fn infer(
     image: &Image,
     graph: &FunctionGraph,
-    facts: &Facts,
+    facts: &impl Deref<Target = Facts>,
     block: &crate::analysis::Block,
     prospero: bool,
     pe_profile: PeSwitchProfile,
@@ -641,6 +642,10 @@ pub(super) fn infer(
         .blocks
         .iter()
         .find(|candidate| candidate.start == fallthrough)?;
+    // Nothing else can end a dispatch (`evaluate_records`).
+    if !super::may_be_dispatch_jump(dispatch.instructions.last()?) {
+        return None;
+    }
     let max_instructions = if prospero {
         MAX_PROSPERO_DISPATCH_INSTRUCTIONS
     } else {
@@ -953,7 +958,7 @@ pub(super) fn infer(
 /// default: every value the AND leaves has its row.
 pub(super) fn infer_masked(
     image: &Image,
-    facts: &Facts,
+    facts: &impl Deref<Target = Facts>,
     block: &crate::analysis::Block,
     pe_profile: PeSwitchProfile,
 ) -> Option<Dispatch> {

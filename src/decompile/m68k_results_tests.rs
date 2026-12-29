@@ -208,3 +208,20 @@ fn the_gcc_convention_reports_only_what_breaks_it() {
         Abi::Gcc
     )));
 }
+
+/// `jsr f; move.l a1, d0; rts`, where `f` may have changed A1. On other
+/// processors such a copy is a result from 0.2.7 (`summary::returns_copies`).
+/// Nobody has compared that with 68000 functions known to return nothing, so the
+/// text stays as it was.
+#[test]
+fn a_copy_of_a_register_that_a_call_may_have_changed_is_no_result() {
+    use crate::decompile::emit::tests::{run_profile, side, text};
+    use crate::decompile::profile;
+    let ir = lift(&[(0x1000, "4eb9 0040 0020 2009 4e75", &[])], Abi::Gcc);
+    let side = || Some(side("raw", "m68k_gcc"));
+    let now = text(&run_profile(&ir, side(), profile::current()));
+    assert!(now.contains("void sub_1000()"), "{now}");
+    assert!(!now.contains("return "), "{now}");
+    let before = text(&run_profile(&ir, side(), profile::before_outputs_027()));
+    assert_eq!(now, before);
+}

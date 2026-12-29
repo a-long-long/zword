@@ -273,6 +273,8 @@ fn a_function_alone_reads_as_it_does_in_a_sweep() {
         "handlers-clang-O1.macho",
         "mac-x64-clang-O1.macho",
         "mac-x64-rust-O2.dylib",
+        "mac-a64-clang-O1.macho",
+        "mac-a64-rust-O2.dylib",
         "arm32-thumb.so",
         "arm32-arm.so",
         "arm32-thumb-names.so",
@@ -345,14 +347,13 @@ fn macho_without(file: &str, table: &str) -> Vec<u8> {
 
 /// A call in AArch64 Mach-O code of a function that never returns ends its
 /// path wherever it stands, where the image's tables list the function and
-/// name no exception table for it. A handler may return in its place, so
-/// nothing is concluded for a function with one, nor without the tables.
+/// name no exception table for it. That of `catches` has a landing pad that
+/// returns, so nothing is concluded for it, nor without the tables.
 #[test]
 fn a_macho_function_without_a_handler_that_only_aborts_ends_its_callers() {
     let file = "handlers-clang-O1.macho";
     let scratch = fixtures::Scratch::new("noreturn-macho");
-    let known =
-        "; LC_FUNCTION_STARTS lists it, and its compact unwind rows name no exception table";
+    let known = "; LC_FUNCTION_STARTS lists it, and its unwind rows name no exception table";
     for (caller, callee, result) in [
         ("_calls", "dies(", "+ 1"),
         ("_calls_deeper", "dies_too(", "+ 2"),
@@ -392,9 +393,11 @@ fn a_macho_function_without_a_handler_that_only_aborts_ends_its_callers() {
     }
 }
 
+/// `mac-x64.cpp` for x86-64 and for AArch64.
+const MAC_FILES: [&str; 2] = ["mac-x64-clang-O1.macho", "mac-a64-clang-O1.macho"];
 /// The functions of `mac-x64.cpp` that never return, by the caller of each,
 /// and whether they have no exception table.
-const MAC_X64: [(&str, &str, bool); 9] = [
+const MAC: [(&str, &str, bool); 9] = [
     ("_calls_dies", "dies(", true),
     ("_calls_dies_framed", "dies_framed(", true),
     ("_calls_throws_always", "throws_always(", true),
@@ -421,17 +424,22 @@ fn assert_ends_at(answer: &Value, callee: &str) {
     assert!(!shown.contains("sink"), "{shown}");
 }
 
-/// In x86-64 Mach-O code a call of a function that never returns ends its path
-/// too, however deep the function that ends the process is called. The unwind
+/// In Mach-O code a call of a function that never returns ends its path,
+/// however deep the function that ends the process is called. The unwind
 /// rows of the functions between, those of the compact index or the frame
 /// description one of them refers to, name no exception table, or no path from
 /// a landing pad of the table returns either. A function with a pad that does
 /// return, or with one that calls such a function, ends no path.
 #[test]
-fn an_intel_mac_function_that_never_returns_ends_its_callers() {
-    let file = "mac-x64-clang-O1.macho";
-    let scratch = fixtures::Scratch::new("noreturn-mac-x64");
-    for (caller, callee, free) in MAC_X64 {
+fn a_mac_function_that_never_returns_ends_its_callers() {
+    for file in MAC_FILES {
+        ends_the_callers_of_what_never_returns(file);
+    }
+}
+
+fn ends_the_callers_of_what_never_returns(file: &str) {
+    let scratch = fixtures::Scratch::new(&format!("noreturn-{file}"));
+    for (caller, callee, free) in MAC {
         let answer = decompile(&scratch, file, caller);
         assert_ends_at(&answer, callee);
         let known = if free {
@@ -460,10 +468,10 @@ fn an_intel_mac_function_that_never_returns_ends_its_callers() {
         assert!(text(&answer).contains("sink"), "{answer}");
     }
     for table in ["starts", "unwind"] {
-        let scratch = fixtures::Scratch::new(&format!("noreturn-mac-x64-{table}"));
+        let scratch = fixtures::Scratch::new(&format!("noreturn-{file}-{table}"));
         let path = scratch.0.join("without.macho");
         std::fs::write(&path, macho_without(file, table)).unwrap();
-        for (caller, ..) in MAC_X64 {
+        for (caller, ..) in MAC {
             let answer = zword(&scratch, &["decompile", path.to_str().unwrap(), caller]);
             let answer: Value = serde_json::from_str(&answer).expect("JSON output");
             assert!(text(&answer).contains("sink"), "{table}: {answer}");
@@ -471,41 +479,107 @@ fn an_intel_mac_function_that_never_returns_ends_its_callers() {
     }
 }
 
+/// `mac-traps.cpp` for x86-64 and for AArch64.
+const MAC_TRAPS: [&str; 2] = ["mac-x64-traps-O1.macho", "mac-a64-traps-O1.macho"];
+
+/// A trap that a Mach-O function branches to ends its path as a call of `abort`
+/// does: the program decided for it. One right behind a call that returns proves
+/// nothing, and neither does one that a debugger goes on behind. `always_traps`
+/// reaches its trap from the entry without a condition. It makes no call that
+/// anything could come back from, so it always counted as one that never
+/// returns.
+#[test]
+fn a_trap_a_mac_function_branches_to_ends_its_callers() {
+    for file in MAC_TRAPS {
+        let scratch = fixtures::Scratch::new(&format!("noreturn-{file}"));
+        let decided = "reachable from it ends in a call that does not return or in a trap it \
+                       branches to; LC_FUNCTION_STARTS lists it, and its unwind rows name no \
+                       exception table";
+        for (caller, callee, known) in [
+            ("_calls_dies_or_traps", "dies_or_traps(", decided),
+            ("_calls_dies_by_switch", "dies_by_switch(", decided),
+            (
+                "_calls_always_traps",
+                "always_traps(",
+                "reachable from it returns",
+            ),
+        ] {
+            let answer = decompile(&scratch, file, caller);
+            assert_ends_at(&answer, callee);
+            let warnings = graph_warnings(&scratch, &answer);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("noreturn: call at 0x")
+                        && warning.ends_with(known)),
+                "{file} {caller}: {warnings:?}"
+            );
+        }
+        for caller in [
+            "_calls_traps_after_call",
+            "_calls_breaks",
+            "_calls_breaks_and_dies",
+        ] {
+            let answer = decompile(&scratch, file, caller);
+            assert!(!text(&answer).contains(NO_FALLTHROUGH), "{file}: {answer}");
+            assert!(text(&answer).contains("sink"), "{file}: {answer}");
+        }
+    }
+}
+
 /// Where a landing pad of a function is not known it may return: the table has
-/// an encoding that is not read, a pad outside the function, or a row out of
-/// order, where the reader stops. The functions without a table stay proven.
+/// an encoding that is not read, a pad outside the function or between two
+/// AArch64 instructions, or a row out of order, where the reader stops. The
+/// functions without a table stay proven.
 #[test]
 fn an_exception_table_that_does_not_read_proves_nothing() {
-    /// The exception table of `dies_guarded`: no base, no types, a call-site
-    /// table in ULEB128 of eight bytes, and its two rows.
-    const TABLE: usize = 0xda0;
-    let bytes = std::fs::read(fixture("mac-x64-clang-O1.macho")).unwrap();
-    let rows = [0xff, 0xff, 1, 8, 6, 0xa, 0x12, 0, 0x10, 0x12, 0, 0];
-    assert_eq!(bytes[TABLE..TABLE + rows.len()], rows);
-    for (name, at, value) in [
-        ("encoding", 2, 5),
-        ("outside", 6, 0x40),
-        ("order", 8, 5),
-        ("same", 0, 0xff),
-    ] {
-        let scratch = fixtures::Scratch::new(&format!("noreturn-mac-x64-table-{name}"));
-        let mut bytes = bytes.clone();
-        bytes[TABLE + at] = value;
-        let path = scratch.0.join("changed.macho");
-        std::fs::write(&path, bytes).unwrap();
-        let answer = |caller: &str| -> Value {
-            let answer = zword(&scratch, &["decompile", path.to_str().unwrap(), caller]);
-            serde_json::from_str(&answer).expect("JSON output")
-        };
-        let guarded = answer("_calls_dies_guarded");
-        if name == "same" {
-            assert_ends_at(&guarded, "dies_guarded(");
-        } else {
-            assert!(text(&guarded).contains("sink"), "{name}: {guarded}");
+    /// The exception table of `dies_guarded` in each file: no base, no types, a
+    /// call-site table in ULEB128 of eight bytes, and its two rows.
+    const TABLES: [(usize, [u8; 12]); 2] = [
+        (0xda0, [0xff, 0xff, 1, 8, 6, 0xa, 0x12, 0, 0x10, 0x12, 0, 0]),
+        (
+            0xe5c,
+            [0xff, 0xff, 1, 8, 0x10, 8, 0x1c, 0, 0x18, 0x18, 0, 0],
+        ),
+    ];
+    for (file, (at, rows)) in MAC_FILES.into_iter().zip(TABLES) {
+        let bytes = std::fs::read(fixture(file)).unwrap();
+        assert_eq!(bytes[at..at + rows.len()], rows, "{file}");
+        let mut changes = vec![
+            ("encoding", 2, 5),
+            ("outside", 6, 0x40),
+            ("order", 8, 5),
+            ("same", 0, 0xff),
+        ];
+        if file.starts_with("mac-a64") {
+            changes.push(("between", 6, 0x1e));
         }
-        assert_ends_at(&answer("_calls_dies_four"), "dies_four(");
-        assert_ends_at(&answer("_calls_throws_again"), "throws_again(");
+        for (name, offset, value) in changes {
+            let mut bytes = bytes.clone();
+            bytes[at + offset] = value;
+            reads_a_changed_table(file, name, bytes);
+        }
     }
+}
+
+/// What the callers in `mac-x64.cpp` show where the table of `dies_guarded` is
+/// changed as `name` says.
+fn reads_a_changed_table(file: &str, name: &str, bytes: Vec<u8>) {
+    let scratch = fixtures::Scratch::new(&format!("noreturn-{file}-table-{name}"));
+    let path = scratch.0.join("changed.macho");
+    std::fs::write(&path, bytes).unwrap();
+    let answer = |caller: &str| -> Value {
+        let answer = zword(&scratch, &["decompile", path.to_str().unwrap(), caller]);
+        serde_json::from_str(&answer).expect("JSON output")
+    };
+    let guarded = answer("_calls_dies_guarded");
+    if name == "same" {
+        assert_ends_at(&guarded, "dies_guarded(");
+    } else {
+        assert!(text(&guarded).contains("sink"), "{name}: {guarded}");
+    }
+    assert_ends_at(&answer("_calls_dies_four"), "dies_four(");
+    assert_ends_at(&answer("_calls_throws_again"), "throws_again(");
 }
 
 /// The same for the panics of Rust code. `calls_guarded` ends in a call of a
@@ -514,20 +588,217 @@ fn an_exception_table_that_does_not_read_proves_nothing() {
 /// its landing pad, so the code behind a call of it stays.
 #[test]
 fn a_rust_function_that_panics_ends_its_callers_and_one_that_catches_does_not() {
-    let file = "mac-x64-rust-O2.dylib";
-    let scratch = fixtures::Scratch::new("noreturn-mac-rust");
-    let answer = decompile(&scratch, file, "_calls_guarded");
-    assert_ends_after(&answer, "panics_guarded(", NO_FALLTHROUGH);
-    let shown = text(&answer);
-    assert!(
-        shown.contains("+ 3") && !shown.contains("return 1"),
-        "{shown}"
-    );
+    for file in ["mac-x64-rust-O2.dylib", "mac-a64-rust-O2.dylib"] {
+        let scratch = fixtures::Scratch::new(&format!("noreturn-{file}"));
+        let answer = decompile(&scratch, file, "_calls_guarded");
+        assert_ends_after(&answer, "panics_guarded(", NO_FALLTHROUGH);
+        let shown = text(&answer);
+        assert!(
+            shown.contains("+ 3") && !shown.contains("return 1"),
+            "{shown}"
+        );
 
-    let answer = decompile(&scratch, file, "_calls_catcher");
-    let shown = text(&answer);
-    assert!(shown.contains("catches_panic("), "{shown}");
-    assert!(!shown.contains(NO_FALLTHROUGH), "{shown}");
+        let answer = decompile(&scratch, file, "_calls_catcher");
+        let shown = text(&answer);
+        assert!(shown.contains("catches_panic("), "{shown}");
+        assert!(!shown.contains(NO_FALLTHROUGH), "{shown}");
+    }
+}
+
+/// The bytes of a fixture with those at each file offset replaced.
+fn changed(file: &str, changes: &[(usize, &[u8], &[u8])]) -> Vec<u8> {
+    let mut bytes = std::fs::read(fixture(file)).unwrap();
+    for (at, old, new) in changes {
+        assert_eq!(bytes[*at..*at + old.len()], **old, "0x{at:x}");
+        bytes[*at..*at + new.len()].copy_from_slice(new);
+    }
+    bytes
+}
+
+/// The functions of `mac-a64-rust-O2.dylib` and which of them have a landing
+/// pad.
+const MAC_A64_RUST: [(&str, bool); 6] = [
+    ("_calls_catcher", false),
+    ("_calls_guarded", false),
+    ("_catches_panic", true),
+    ("_panics_guarded", true),
+    ("_panics_with_guard", true),
+    ("_raise", false),
+];
+
+/// LLD leaves a function to its frame description where it cannot describe the
+/// frame in the compact index of an AArch64 Mach-O file, and lists its
+/// exception table without the flag in the row. Every function of the file was
+/// partial for it. The table is known where the description names the same one,
+/// and a function for which the two do not agree is the only one that is
+/// partial for it. A call of that one ends no path.
+#[test]
+fn a_mac_function_left_to_its_frame_description_has_the_table_both_name() {
+    const FILE: &str = "mac-a64-rust-O2.dylib";
+    const PREFIX: &str = "Mach-O exception cleanup metadata: ";
+    /// The descriptor of `catches_panic` and that of `panics_guarded`: a
+    /// function offset and the offset of its table.
+    const CATCHES: usize = 0x788;
+    const GUARDED: usize = 0x790;
+    /// The frame description of `panics_guarded`: its start and its table.
+    const START: usize = 0x1848;
+    const TABLE: usize = 0x1859;
+    const UNLISTED: &str = "the frame description names an exception table that the compact-unwind index does not list";
+    type Change = (usize, &'static [u8], &'static [u8]);
+    type Case<'a> = (&'a str, &'a [Change], &'a [(&'a str, &'a str)]);
+    let cases: [Case; 6] = [
+        ("same", &[], &[]),
+        (
+            "other",
+            &[(GUARDED + 4, &[0x1c, 7], &[0x28, 7])],
+            &[(
+                "_panics_guarded",
+                "the compact-unwind index and the frame description name different exception tables",
+            )],
+        ),
+        (
+            "none",
+            &[(
+                TABLE,
+                &[0xc3, 0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                &[0; 8],
+            )],
+            &[(
+                "_panics_guarded",
+                "the compact-unwind index names an exception table and the frame description none",
+            )],
+        ),
+        (
+            "missing",
+            &[(START, &[0xd0], &[0xd4])],
+            &[(
+                "_panics_guarded",
+                "the frame description its compact-unwind row refers to was not found",
+            )],
+        ),
+        (
+            "row",
+            &[(CATCHES, &[0xfc, 5], &[0xe0, 5])],
+            &[
+                (
+                    "_calls_guarded",
+                    "compact-unwind LSDA descriptor disagrees with its function row",
+                ),
+                ("_catches_panic", UNLISTED),
+            ],
+        ),
+        (
+            "between",
+            &[(CATCHES, &[0xfc, 5], &[0xf0, 5])],
+            &[
+                (
+                    "_calls_guarded",
+                    "a compact-unwind LSDA descriptor points into the function",
+                ),
+                ("_catches_panic", UNLISTED),
+            ],
+        ),
+    ];
+    for (name, changes, doubtful) in cases {
+        let scratch = fixtures::Scratch::new(&format!("mac-rows-{name}"));
+        let path = scratch.0.join("changed.dylib");
+        std::fs::write(&path, changed(FILE, changes)).unwrap();
+        for (function, has_pad) in MAC_A64_RUST {
+            let answer = zword(&scratch, &["decompile", path.to_str().unwrap(), function]);
+            let answer: Value = serde_json::from_str(&answer).expect("JSON output");
+            let warnings = graph_warnings(&scratch, &answer);
+            let said: Vec<_> = warnings
+                .iter()
+                .filter_map(|warning| warning.strip_prefix(PREFIX))
+                .collect();
+            let expected: Vec<_> = doubtful
+                .iter()
+                .filter(|(doubted, _)| *doubted == function)
+                .map(|(_, reason)| *reason)
+                .collect();
+            assert_eq!(said, expected, "{name} {function}");
+            // A function whose table is not known may return. The text of its
+            // caller then runs on into the next function.
+            let runs_on = function == "_calls_guarded"
+                && doubtful
+                    .iter()
+                    .any(|(doubted, _)| *doubted == "_panics_guarded");
+            if !has_pad {
+                let status = if expected.is_empty() && !runs_on {
+                    "complete"
+                } else {
+                    "partial"
+                };
+                assert_eq!(answer["status"], status, "{name}: {answer}");
+            }
+            if function == "_calls_guarded" {
+                let ends = text(&answer).contains(NO_FALLTHROUGH);
+                assert_eq!(ends, !runs_on, "{name}: {answer}");
+            }
+        }
+    }
+}
+
+/// LLD writes such rows for Intel, too, where the table of the index is shown.
+/// One that the frame description contradicts is not known.
+#[test]
+fn an_intel_mac_table_that_the_frame_description_contradicts_is_not_read() {
+    const FILE: &str = "mac-x64-rust-O2.dylib";
+    const NOTE: &str = "// exception table not read: ";
+    /// The descriptor of `panics_guarded`, and its frame description.
+    const GUARDED: usize = 0x768;
+    const START: usize = 0x17e8;
+    const TABLE: usize = 0x17f9;
+    let answers = |name: &str, bytes: &[u8]| {
+        let scratch = fixtures::Scratch::new(&format!("mac-rows-x64-{name}"));
+        let path = scratch.0.join("changed.dylib");
+        std::fs::write(&path, bytes).unwrap();
+        ["_panics_guarded", "_panics_with_guard", "_catches_panic"].map(|function| {
+            let answer = zword(&scratch, &["decompile", path.to_str().unwrap(), function]);
+            let answer: Value = serde_json::from_str(&answer).expect("JSON output");
+            text(&answer).to_owned()
+        })
+    };
+    let same = answers("same", &changed(FILE, &[]));
+    for shown in &same {
+        assert!(!shown.contains(NOTE), "{shown}");
+        assert!(shown.contains("landing pad"), "{shown}");
+    }
+    // Whether `panics_guarded` returns is not known then, since 0.2.6: the code
+    // behind its call is shown, a trap.
+    let [_, with_guard, catches] = &same;
+    let ended = "__no_fallthrough(); /* inferred after call */";
+    assert_eq!(catches.matches(ended).count(), 1, "{catches}");
+    let others = [with_guard.clone(), catches.replace(ended, "__trap();")];
+    type Change = (usize, &'static [u8], &'static [u8]);
+    let cases: [(&str, Change, &str); 3] = [
+        (
+            "other",
+            (GUARDED + 4, &[0xf8, 6], &[4, 7]),
+            "the compact-unwind index and the frame description name different exception tables",
+        ),
+        (
+            "none",
+            (
+                TABLE,
+                &[0xff, 0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                &[0; 8],
+            ),
+            "the compact-unwind index names an exception table and the frame description none",
+        ),
+        (
+            "missing",
+            (START, &[0x38], &[0x39]),
+            "the frame description its compact-unwind row refers to was not found",
+        ),
+    ];
+    for (name, change, reason) in cases {
+        let [guarded, left @ ..] = answers(name, &changed(FILE, &[change]));
+        let note = guarded.lines().find(|line| line.starts_with(NOTE));
+        let note = note.unwrap_or_else(|| panic!("{name}:\n{guarded}"));
+        assert!(note.contains(reason), "{name}: {note}");
+        assert_eq!(left, others, "{name}");
+    }
 }
 
 /// The images of `arm32.cpp`, and which of the two starts in [`ARM32`] is that

@@ -587,6 +587,7 @@ pub fn open_image(
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::Mz
         | ArtifactKind::PsxExe
         | ArtifactKind::Gba
         | ArtifactKind::Xbe
@@ -1197,7 +1198,6 @@ fn decompile_at_keeping_with_entry_sync(
                 crate::rules::current().graph,
                 inferred_arm_mode,
             )?;
-            store::note_stack_failure(binary_id, &image);
             drop(image);
             let (saved, decompiled, cached, output) = publish_graph_and_decompilation(
                 root,
@@ -2351,7 +2351,7 @@ mod tests {
             direct
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-call-cycles-v1")
+                .ends_with("+reachable-disassembly-outputs-027-v1")
         );
         let text: Vec<&str> = direct
             .decompilation

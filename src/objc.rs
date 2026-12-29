@@ -85,6 +85,10 @@ pub const METHOD_LIST_RELATIVE: u32 = 0x8000_0000;
 /// `method_list_t` flag of a relative list in the shared cache: name
 /// offsets are relative to the cache's selector base, not to the entry.
 pub const METHOD_LIST_DIRECT_SELECTORS: u32 = 0x4000_0000;
+/// `method_list_t` flag of a relative list in the shared cache: the offsets of
+/// names and of types both count from the cache's selector base
+/// (`methodListUsesTypeOffsets` in dyld's `ObjCVisitor.h`).
+pub const METHOD_LIST_DIRECT_TYPES: u32 = 0x2000_0000;
 /// `objc_image_info::flags` bit: categories carry class properties.
 pub const IMAGE_HAS_CATEGORY_CLASS_PROPERTIES: u32 = 1 << 6;
 
@@ -519,7 +523,8 @@ impl<'a> Parser<'a> {
             return (out, false);
         };
         let relative = flags & METHOD_LIST_RELATIVE != 0;
-        let direct = relative && flags & METHOD_LIST_DIRECT_SELECTORS != 0;
+        let direct_types = relative && flags & METHOD_LIST_DIRECT_TYPES != 0;
+        let direct = direct_types || relative && flags & METHOD_LIST_DIRECT_SELECTORS != 0;
         if direct && self.meta.relative_selector_base.is_none() {
             // Name offsets of such a list count from the shared cache's
             // selector base, which a single image does not hold. An image
@@ -576,9 +581,27 @@ impl<'a> Parser<'a> {
                         }
                     })
                 };
-                let types = self
-                    .relative(entry + 4)
-                    .and_then(|target| self.text(target));
+                let types = if direct_types {
+                    // Unsigned, unlike the name above: dyld writes and reads
+                    // this offset as a `uint32_t` (`ObjCVisitor.cpp`,
+                    // `Method::setTypes` and `getTypes`), so no type lies
+                    // below the base. A name is read as the Objective-C
+                    // runtime reads it, through a signed `RelativePointer`.
+                    let types = self
+                        .meta
+                        .relative_selector_base
+                        .and_then(|base| base.checked_add(self.u32(entry + 4)?.into()))
+                        .and_then(|target| self.text(target));
+                    if types.is_none() {
+                        problems.add(format!(
+                            "method {index} of list {address:#x} has no readable type encoding"
+                        ));
+                    }
+                    types
+                } else {
+                    self.relative(entry + 4)
+                        .and_then(|target| self.text(target))
+                };
                 let imp = self
                     .offset(entry + 8)
                     .filter(|&offset| offset != 0 && with_imps)

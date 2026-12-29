@@ -1,6 +1,6 @@
 [package]
 name = "zword"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 # The oldest toolchain that builds every target with the locked dependencies
 # (ra_ap_* 0.0.360 declare 1.98); checked with `cargo +1.98.1 check --all-targets`.
@@ -37,15 +37,18 @@ bench-switches = []
 # library does not cover (secret: volatile writes that clear key material):
 # - on a module declaration in lib.rs, which covers every submodule too:
 #   capsule, patch, source_index, store;
-# - at the top of a module: capsule::unnamed, isolation::os_limits (Job
-#   Objects, setrlimit, proc_pid_rusage), macos_path_trust, patch::write,
-#   secret, store::import_paths, store::trust, and the inline module
-#   windows_path_trust::windows_profile;
-# - on single functions: annotations (one), artifact (two), patch::write
-#   (one more), sweep::export (six), and the MCP server's security module
+# - at the top of a module: capsule::unnamed, isolation::cgroup,
+#   isolation::os_limits (Job Objects, setrlimit, proc_pid_rusage),
+#   macos_path_trust, patch::write, secret, store::import_paths,
+#   store::trust, and the inline modules windows_path_trust::windows_profile
+#   and `unix` and `windows` in src/bin/zword_mcp/local_session.rs;
+# - on single functions: annotations (one), artifact (two), isolation::pool
+#   (one), main.rs (one), patch::write (one more), store::pseudo_fs (two),
+#   sweep::export (six), and the MCP server's security module
 #   (src/bin/zword_mcp/security.rs, two).
-# The library's unit tests (lib.rs) and two integration test files
-# (tests/common/mod.rs, tests/parser_alloc_limits.rs) may use `unsafe`.
+# The library's unit tests (lib.rs) and three integration test files
+# (tests/common/mod.rs, tests/common/cpu_clock.rs,
+# tests/parser_alloc_limits.rs) may use `unsafe`.
 # Everything else, the format parsers, loaders, emulator and decompiler
 # included, cannot use `unsafe` without an edit here or a visible `allow`.
 #

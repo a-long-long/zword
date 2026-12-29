@@ -277,6 +277,17 @@ pub(crate) fn passes_argument(convention: CallConvention) -> bool {
         .is_some_and(|register| super::calls::argument_registers(convention).contains(&register))
 }
 
+/// The registers that pass an integer argument of `convention`, for a function
+/// whose text counts such an argument as a value in the register of the result.
+/// Up to 0.2.6 it did not, and the text showed the callee's result there.
+pub(super) fn copied_arguments(
+    convention: CallConvention,
+    profile: &SemanticProfile,
+) -> Option<&'static [&'static str]> {
+    let counts = profile.has_outputs_027();
+    counts.then(|| super::calls::argument_registers(convention))
+}
+
 /// The register `convention` returns a floating-point value in. An empty name
 /// where the IR has no register for one: the instructions that set it are then
 /// among those whose effects are not known.
@@ -335,6 +346,27 @@ pub(crate) fn leave_at(ir: &mut Cow<'_, FunctionIr>, exits: impl Fn(u64) -> bool
     ir.blocks.retain(|block| kept.contains(&block.start));
 }
 
+/// Ends the body `ir` at the `jumps` that the analysis takes for the last
+/// instruction of the function (`analysis::TAIL_JUMP_WARNING_PREFIX`). It does
+/// not read on there, and the block still names where the jump goes, which
+/// reads like a path that is not known.
+pub(crate) fn leave_by(ir: &mut Cow<'_, FunctionIr>, jumps: &[u64]) {
+    let starts: BTreeSet<u64> = ir.blocks.iter().map(|block| block.start).collect();
+    let leaves = |block: &crate::ir::IrBlock| {
+        let last = block.instructions.last();
+        last.is_some_and(|last| jumps.contains(&last.address))
+            && block.successors.iter().any(|next| !starts.contains(next))
+    };
+    if !ir.blocks.iter().any(leaves) {
+        return;
+    }
+    for block in &mut ir.to_mut().blocks {
+        if leaves(block) {
+            block.successors.retain(|next| starts.contains(next));
+        }
+    }
+}
+
 /// What the lifted body `ir` leaves in the integer result register of
 /// `convention`. `whole` says that its graph is complete, and the functions
 /// `kept` names leave in the register what was there.
@@ -348,6 +380,30 @@ pub(crate) fn own_left(
         return OwnLeft::Unknown;
     };
     let body = Body::new(ir);
+    match own_left_in(&body, whole, register, kept) {
+        OwnLeft::Unwritten { .. } if body.makes_float(convention) => OwnLeft::Value,
+        left => left,
+    }
+}
+
+/// The same for a register that holds no result: what `body` leaves in
+/// `register`.
+pub(crate) fn left_in(
+    ir: &FunctionIr,
+    whole: bool,
+    register: &'static str,
+    kept: &BTreeSet<Place>,
+) -> OwnLeft {
+    own_left_in(&Body::new(ir), whole, register, kept)
+}
+
+fn own_left_in(
+    body: &Body<'_>,
+    whole: bool,
+    register: &'static str,
+    kept: &BTreeSet<Place>,
+) -> OwnLeft {
+    let ir = body.ir;
     if body.open || !whole && body.unclear {
         return OwnLeft::Unknown;
     }
@@ -395,9 +451,6 @@ pub(crate) fn own_left(
     // A register of the caller's own window is no argument.
     if unknown || inside {
         return OwnLeft::Unknown;
-    }
-    if body.makes_float(convention) {
-        return OwnLeft::Value;
     }
     OwnLeft::Unwritten {
         calls: calls.into_iter().collect(),
@@ -724,7 +777,7 @@ fn reads_first(instructions: &[InstructionIr], schema: u32, register: &str) -> O
 /// Whether an instruction is one of the x87 unit: its first byte, behind the
 /// prefixes, is one of eight.
 fn is_x87(instruction: &InstructionIr) -> bool {
-    let bytes = instruction.bytes.as_bytes();
+    let bytes = instruction.bytes.digits();
     let mut pairs = bytes.chunks_exact(2);
     let prefixes: [&[u8]; 9] = [
         b"26", b"2e", b"36", b"3e", b"64", b"65", b"66", b"67", b"9b",
@@ -1030,7 +1083,8 @@ impl Reach {
 /// A callee whose name says that it returns nothing leaves none wherever the
 /// register is read. What the code of another one left there is asked only
 /// where no instruction reads the register: one that does says that there is a
-/// result. The text of an x86-64 callee answers for its code (`library_types`).
+/// result. The text of an x86-64 callee answers for its code, which is asked
+/// where the text does not say (`library_types`).
 ///
 /// Behind a callee whose code keeps the register and whose text is `void`, the
 /// value is the one that was there in front of the call ([`keep`]).
@@ -1065,8 +1119,12 @@ pub(super) fn forget(
         })
     };
     let argument = passes_argument(convention);
+    let runtime = profile.has_outputs_027();
     if !by_text {
-        keep(function, family, callees, argument, same);
+        let arguments = copied_arguments(convention, profile).unwrap_or_default();
+        keep(
+            function, family, runtime, callees, argument, arguments, same,
+        );
     }
     let mut body = None;
     let mut read_behind = None;
@@ -1095,7 +1153,7 @@ pub(super) fn forget(
         if !same(site) {
             continue;
         }
-        let named = declared(function, site, cause, family, callees);
+        let named = declared(function, site, cause, family, runtime, callees);
         if named.is_none() && by_text {
             continue;
         }
@@ -1113,7 +1171,10 @@ pub(super) fn forget(
                 });
                 let insn = function.insns.get(cause as usize);
                 let read = insn.is_none_or(|insn| read_behind.call(insn));
-                match (!read).then(|| by_code(site, argument, callees)).flatten() {
+                match (!read)
+                    .then(|| by_code(site, argument, runtime, callees))
+                    .flatten()
+                {
                     Some(callee) => callee,
                     None => continue,
                 }
@@ -1137,14 +1198,14 @@ pub(super) fn forget(
         if !same(site) {
             continue;
         }
-        let mut callee = declared(function, site, last, family, callees);
+        let mut callee = declared(function, site, last, family, runtime, callees);
         let mut keeps = false;
         if callee.is_none() && !by_text {
-            keeps = argument && no_result(site, callees) == Some(NoResult::Kept);
+            keeps = argument && no_result(site, runtime, callees) == Some(NoResult::Kept);
             callee = if keeps {
                 shown_name(site, callees)
             } else {
-                by_code(site, argument, callees)
+                by_code(site, argument, runtime, callees)
             };
         }
         if let Some(callee) = callee {
@@ -1186,13 +1247,16 @@ pub(super) fn forget(
 /// Puts in the place of a call's result what the register held in front of the
 /// call, where the code of the callee keeps it there and shows no result.
 /// `same` says of a call that its result is in the register, and `argument` that
-/// the register passes one. A callee whose name says that it returns nothing is
-/// left to [`forget`].
+/// the register passes one; `arguments` are the registers that do
+/// ([`with_a_value`]). A callee whose name says that it returns nothing is left
+/// to [`forget`].
 fn keep(
     function: &mut Function,
     family: Option<Family>,
+    runtime: bool,
     callees: &dyn CalleeSource,
     argument: bool,
+    arguments: &[&str],
     same: impl Fn(&CallSite) -> bool,
 ) {
     let mut found = InFront::new();
@@ -1213,8 +1277,8 @@ fn keep(
         };
         if value.uses == 0
             || !same(site)
-            || declared(function, site, cause, family, callees).is_some()
-            || no_result(site, callees) != Some(NoResult::Kept)
+            || declared(function, site, cause, family, runtime, callees).is_some()
+            || !keeps_result(site, runtime, callees)
         {
             continue;
         }
@@ -1223,7 +1287,7 @@ fn keep(
         }
     }
     if !argument {
-        found = with_a_value(function, found, |_| false);
+        found = with_a_value(function, found, arguments, |_| false);
     }
     put_in_place(function, &found);
 }
@@ -1264,14 +1328,23 @@ fn at_first(found: &InFront) -> InFront {
 
 /// Those with a value of the function in front of them, on one path at least.
 /// What the function received in a register that passes no argument is none, and
-/// `left` says of other values that they are none.
-fn with_a_value(function: &Function, found: InFront, left: impl Fn(ValueId) -> bool) -> InFront {
+/// `left` says of other values that they are none. An argument it received in
+/// one of the registers `arguments` names is a value: the function copied it
+/// into the register of the result (`mov rax, rdi`).
+fn with_a_value(
+    function: &Function,
+    found: InFront,
+    arguments: &[&str],
+    left: impl Fn(ValueId) -> bool,
+) -> InFront {
     let first = at_first(&found);
+    let is_argument = |var: VarId| arguments.iter().any(|name| function.var_is(var, name));
     let is_value = |id: ValueId| {
         let mut set = vec![id];
         let mut at = 0;
         while at < set.len() {
             match &function.value(set[at]).op {
+                Op::LiveIn(var) if is_argument(*var) => return true,
                 Op::LiveIn(_) | Op::Unknown { .. } => {}
                 _ if left(set[at]) => {}
                 Op::Phi { inputs, .. } if set.len() < MAX_JOINS => {
@@ -1294,9 +1367,59 @@ fn with_a_value(function: &Function, found: InFront, left: impl Fn(ValueId) -> b
     with
 }
 
-fn put_in_place(function: &mut Function, found: &InFront) {
+/// Marks the jumps `tails` of x86-64 code, by block, behind which the function
+/// can have a result although the callee's text is `void`: `mov eax, 7; jmp f`
+/// returns 7 where `f` leaves RAX alone. The text goes on to show the call as
+/// the result, as it did up to 0.2.6.
+///
+/// A jump stays unmarked only where the callee's code shows that it writes over
+/// the register. The register of a floating-point result is not looked at, so
+/// all are marked in a function that returns such a value on another way.
+pub(super) fn keep_at_jumps(function: &mut Function, callees: &dyn CalleeSource, tails: &[u32]) {
+    let float = function.blocks.iter().any(|block| match &block.term {
+        Terminator::Return { values, .. } => super::emit::returned_at(function, values)
+            .is_some_and(|(place, _)| matches!(place, RetLoc::Vector(_))),
+        _ => false,
+    });
+    let mut found = Vec::new();
+    for &at in tails {
+        let Some(block) = function.blocks.get(at as usize) else {
+            continue;
+        };
+        let Terminator::TailCall { site, .. } = &block.term else {
+            continue;
+        };
+        if (float || !writes_over(site, callees))
+            && let Some(callee) = shown_name(site, callees)
+            && let Some(instruction) = (block.first_insn + block.insn_count).checked_sub(1)
+        {
+            found.push(Jump {
+                instruction,
+                callee,
+                keeps: true,
+            });
+        }
+    }
+    if !found.is_empty() {
+        let leftovers = function.leftovers.get_or_insert_with(Default::default);
+        leftovers.jumps.extend(found);
+    }
+}
+
+/// Whether the code that `site` leads to is known to leave nothing in the
+/// register of the result, also where that code is behind a stub for a function
+/// of the file.
+fn writes_over(site: &CallSite, callees: &dyn CalleeSource) -> bool {
+    let Target::Direct { address } = site.target else {
+        return false;
+    };
+    let writes = |address| callees.no_result(address, true) == Some(NoResult::Leftover);
+    writes(address) || callees.export_definition(address).is_some_and(writes)
+}
+
+fn put_in_place(function: &mut Function, found: &InFront) -> InFront {
     if found.is_empty() {
-        return;
+        return InFront::new();
     }
     let first = at_first(found);
     let stands = |id: ValueId| first.get(&id).map_or(id, |&(value, _)| value);
@@ -1321,16 +1444,26 @@ fn put_in_place(function: &mut Function, found: &InFront) {
         block.term.map_operands(stands);
     }
     function.recount();
+    first
 }
 
 /// The same as [`keep`] on x86-64, after the calls are typed. `typed` lists the
 /// results of callees that return nothing. Of those whose own text says it, the
 /// code is asked only where a return or an instruction takes what is in the
-/// register.
+/// register. `runtime` is that of [`CalleeSource::no_result`].
+///
+/// With `arguments`, the answer of [`copied_arguments`], the code is asked about
+/// every other callee as well: a text says nothing of its result where it is
+/// partial, where many others were asked before it, and where it hands on what
+/// a function without a result left. The arguments in the table of the calls are
+/// put in place then too: a call can take what is in the register.
 pub(super) fn keep_typed(
     function: &mut Function,
+    runtime: bool,
+    table: &mut super::calls::CallTable,
     callees: &dyn CalleeSource,
     typed: &[(ValueId, VoidCallee)],
+    arguments: Option<&[&str]>,
 ) {
     let mut takers = None;
     let mut found = InFront::new();
@@ -1348,14 +1481,43 @@ pub(super) fn keep_typed(
         } => Some((call, var)),
         _ => None,
     };
-    for (id, callee) in typed {
-        let Some((_, var)) = result_of(function, *id).filter(|_| callee.from_body) else {
-            continue;
-        };
+    let keeps = |function: &Function, call: ValueId| match &function.value(call).op {
+        Op::Call(site) => keeps_result(site, runtime, callees),
+        _ => false,
+    };
+    // Nearly no callee keeps the register, so its code is asked first.
+    let mut ask = |id: ValueId, call: ValueId, var: VarId| {
+        if !keeps(function, call) {
+            return;
+        }
         let takers = takers.get_or_insert_with(|| Takers::new(function));
-        let reach = Reach::of(function, takers, *id, var);
+        let reach = Reach::of(function, takers, id, var);
         if reach.returned || reach.read {
-            waiting.push(*id);
+            waiting.push(id);
+        }
+    };
+    for (id, callee) in typed {
+        if let Some((call, var)) = result_of(function, *id).filter(|_| callee.from_body) {
+            ask(*id, call, var);
+        }
+    }
+    if arguments.is_some() {
+        for (id, value) in function.values.iter().enumerate() {
+            let id = id as ValueId;
+            if value.uses != 0
+                && !by_text(id)
+                && let Some((call, var)) = result_of(function, id)
+                && let Op::Call(site) = &function.value(call).op
+                && matches!(site.target, Target::Direct { .. })
+                && in_front(site, var).is_some_and(|(before, _)| {
+                    !matches!(
+                        function.value(before).op,
+                        Op::LiveIn(same) if same == var
+                    ) && !matches!(function.value(before).op, Op::Unknown { .. })
+                })
+            {
+                ask(id, call, var);
+            }
         }
     }
     while let Some(id) = waiting.pop() {
@@ -1365,22 +1527,25 @@ pub(super) fn keep_typed(
         let Op::Call(site) = &function.value(call).op else {
             continue;
         };
-        if no_result(site, callees) != Some(NoResult::Kept) {
+        if !keeps(function, call) {
             continue;
         }
         let Some(before) = in_front(site, var) else {
             continue;
         };
         found.insert(id, before);
-        if by_text(before.0) && !found.contains_key(&before.0) {
+        if (by_text(before.0) || arguments.is_some()) && !found.contains_key(&before.0) {
             waiting.push(before.0);
         }
     }
     if !found.is_empty() {
         // Each of `typed` that is not in `found` is a leftover.
         let left = |id: ValueId| listed.contains_key(&id);
-        let found = with_a_value(function, found, left);
-        put_in_place(function, &found);
+        let found = with_a_value(function, found, arguments.unwrap_or_default(), left);
+        let first = put_in_place(function, &found);
+        if arguments.is_some() {
+            table.replace_arguments(|id| first.get(&id).map_or(id, |&(value, _)| value));
+        }
     }
 }
 
@@ -1468,16 +1633,18 @@ pub(super) fn forget_typed(
 }
 
 /// The callee of the call or jump at `instruction`, where its name says that
-/// it returns nothing.
+/// it returns nothing. `runtime` asks for the names of the runtimes as well.
 fn declared(
     function: &Function,
     site: &CallSite,
     instruction: InsnIx,
     family: Option<Family>,
+    runtime: bool,
     callees: &dyn CalleeSource,
 ) -> Option<VoidCallee> {
     let named = |callee: Callee<'_>, name: &dyn Fn() -> Option<String>| {
-        callees.declared_void(&callee).then_some(())?;
+        let void = callees.declared_void(&callee) || runtime && callees.runtime_void(&callee);
+        void.then_some(())?;
         Some(VoidCallee {
             name: name()?,
             by_symbol: callees.prototype(&callee).is_none(),
@@ -1506,17 +1673,30 @@ fn declared(
 /// The same where its code shows it. Where the register passes no `argument`, a
 /// callee that keeps it counts too, if the caller had no value there
 /// ([`keep`]).
-fn by_code(site: &CallSite, argument: bool, callees: &dyn CalleeSource) -> Option<VoidCallee> {
-    let nothing = match no_result(site, callees)? {
+fn by_code(
+    site: &CallSite,
+    argument: bool,
+    runtime: bool,
+    callees: &dyn CalleeSource,
+) -> Option<VoidCallee> {
+    let nothing = match no_result(site, runtime, callees)? {
         NoResult::Leftover => true,
         NoResult::Kept => !argument,
     };
     nothing.then(|| shown_name(site, callees)).flatten()
 }
 
-fn no_result(site: &CallSite, callees: &dyn CalleeSource) -> Option<NoResult> {
+/// Whether it is [`NoResult::Kept`].
+fn keeps_result(site: &CallSite, runtime: bool, callees: &dyn CalleeSource) -> bool {
     match site.target {
-        Target::Direct { address } => callees.no_result(address),
+        Target::Direct { address } => callees.keeps_result(address, runtime),
+        _ => false,
+    }
+}
+
+fn no_result(site: &CallSite, runtime: bool, callees: &dyn CalleeSource) -> Option<NoResult> {
+    match site.target {
+        Target::Direct { address } => callees.no_result(address, runtime),
         Target::Indirect { .. } => None,
     }
 }
@@ -1577,6 +1757,25 @@ impl LeftAtReturn {
         };
         format!("{place}{register} holds only what {who} left there")
     }
+}
+
+/// The tail calls `tails` of callees without a result, by block, that give the
+/// caller nothing: behind a callee that keeps the register
+/// ([`keeps_at_jump`]) it finds what the function had there, and the code of
+/// one that leaves a floating-point result says more than its declaration.
+pub(super) fn ends(function: &Function, tails: &[(u32, VoidCallee)]) -> Vec<(u32, String)> {
+    let mut ends = Vec::new();
+    if function.float_tail.is_some() {
+        return ends;
+    }
+    for (at, callee) in tails {
+        let float = function.float_tails.iter().any(|(tail, _)| tail == at);
+        let block = function.blocks.get(*at as usize).filter(|_| !float);
+        if block.is_some_and(|block| !keeps_at_jump(function, block)) {
+            ends.push((*at, super::calls::sanitize(&callee.name)));
+        }
+    }
+    ends
 }
 
 /// `None` where no path does, or where another one holds something that is

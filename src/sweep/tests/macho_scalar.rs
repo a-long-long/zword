@@ -305,8 +305,9 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         // are checked here, and the v206 plan beside them at the end.
         let name = if view { name } else { SWEEP_PROFILE };
         let [current, system, first, old] = &scalar_keys(name);
-        let current = &with_outputs_026(with_outputs_025(current.clone()));
-        assert_eq!(*current, current_rendering(cpu.newest_key(name)));
+        let released = with_outputs_026(with_outputs_025(current.clone()));
+        let current = &released;
+        assert_eq!(*current, before_outputs_027(cpu.newest_key(name)));
         assert_eq!(*first, with_scalar_floats(old.clone()));
         assert_eq!(first.semantic_profile ^ old.semantic_profile, 1 << 118);
         assert_eq!(old.ir_schema_version, 38);

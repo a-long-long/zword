@@ -56,11 +56,12 @@ use serde::{Deserialize, Serialize};
 use super::abi::AbiId;
 use super::calls::{self, ArgPlace, CallTable, Callee, CalleeSource, RecoveredCall, Source};
 use super::emit::{Tree, VarIx};
-use super::hir::{Function, Op, Pred, Target, Terminator, ValueId, VarId};
+use super::hir::{Function, Op, Pred, RetLoc, Target, Terminator, ValueId, VarId};
 use super::id_hash::{IdMap, IdSet, InputSet};
 use super::profile::SemanticProfile;
 use super::protos::{self, DataModel, Family, Signedness, TypeKind, TypeRef};
 use super::summary::{FunctionSummary, ParamPlace};
+use super::void_callees::NoResult;
 use crate::ir::{BinaryOp, CallConvention};
 
 pub mod declared;
@@ -674,6 +675,22 @@ enum Slot {
 enum CallSig {
     Proto(protos::Prototype),
     Known(&'static FnSig),
+}
+
+impl CallSig {
+    fn is_void(self) -> bool {
+        match self {
+            CallSig::Proto(row) => row.return_type().is_void(),
+            CallSig::Known(row) => row.ret.is_none(),
+        }
+    }
+
+    fn is_variadic(self) -> bool {
+        match self {
+            CallSig::Proto(row) => row.is_variadic(),
+            CallSig::Known(row) => row.variadic,
+        }
+    }
 }
 
 /// The prototype the symbol of the function at `entry` names, and the name;
@@ -1356,9 +1373,21 @@ struct Pass<'a> {
     /// its result through X8, and whose own text is `void`, leaves none
     /// either ([`Self::result_through_x8`]).
     void_tails: bool,
+    /// ELF x86-64 under the 0.2.7 outputs: a function of the file that is
+    /// called through its PLT stub is asked whether its text is `void`
+    /// ([`Self::hands_on`]).
+    void_exports: bool,
+    /// x86-64 under the 0.2.7 outputs: the code of a callee whose text does not
+    /// say whether it returns something is asked ([`Self::leaves_nothing`]).
+    asks_code: bool,
+    /// The values that reach a return, through joins at most
+    /// ([`Self::is_returned`]).
+    returned: OnceCell<BTreeSet<ValueId>>,
     /// Under the 0.2.5 outputs the name of a callee can say that it returns
     /// nothing where no prototype types the call ([`Self::is_declared_void`]).
     declared_names: bool,
+    /// Whether the names of a runtime count too (`CalleeSource::runtime_void`).
+    runtime_names: bool,
     /// The named-types layer (`PassSet::NAMED_TYPES`): signed library types
     /// where every reader reads the bits alike, and the reads of a narrow
     /// parameter's low bits typed by the function's own prototype.
@@ -1580,7 +1609,12 @@ pub fn infer_all(
         declarations,
         void_tails: callee_types.is_some_and(SemanticProfile::has_outputs_025_later)
             && crate::aarch64::is_aarch64(architecture),
+        void_exports: void_exports(callee_types, format, architecture),
+        asks_code: architecture == "x86_64"
+            && callee_types.is_some_and(SemanticProfile::has_outputs_027),
+        returned: OnceCell::new(),
         declared_names: callee_types.is_some_and(SemanticProfile::has_outputs_025_later),
+        runtime_names: callee_types.is_some_and(SemanticProfile::has_outputs_027),
         named: named && declarations && readable,
         propagated: propagated && named && declarations && readable,
         table,
@@ -1656,6 +1690,12 @@ pub fn infer_all(
     typing
 }
 
+/// [`Pass::void_exports`].
+fn void_exports(profile: Option<&SemanticProfile>, format: &str, architecture: &str) -> bool {
+    let asks = profile.is_some_and(SemanticProfile::has_outputs_027);
+    asks && format == "elf" && architecture == "x86_64"
+}
+
 /// What [`void_call_results`] finds in a function.
 #[derive(Debug, Default)]
 pub struct VoidResults {
@@ -1664,6 +1704,10 @@ pub struct VoidResults {
     /// A tail call of the function may return a result: its returns decide
     /// nothing alone.
     pub tail_result: bool,
+    /// x86-64 under the 0.2.7 outputs: the tail calls whose callee's own text
+    /// says that it returns nothing, by block. The function can have a result
+    /// behind them all the same (`void_callees::keep_at_jumps`).
+    pub tails: Vec<u32>,
 }
 
 /// The integer results of the calls whose callee's prototype declares no
@@ -1702,7 +1746,12 @@ pub fn void_call_results(
         readable: true,
         declarations: true,
         void_tails: false,
+        void_exports: void_exports(callee_types, format, architecture),
+        asks_code: architecture == "x86_64"
+            && callee_types.is_some_and(SemanticProfile::has_outputs_027),
+        returned: OnceCell::new(),
         declared_names: callee_types.is_some_and(SemanticProfile::has_outputs_025_later),
+        runtime_names: callee_types.is_some_and(SemanticProfile::has_outputs_027),
         named: false,
         propagated: false,
         table,
@@ -1723,12 +1772,22 @@ pub fn void_call_results(
         forwarded_pointers: false,
     };
     pass.bodies = pass.collect_bodies(callee_types);
-    let tails_void = function.blocks.iter().enumerate().all(|(index, block)| {
-        !matches!(block.term, Terminator::TailCall { .. })
-            || table
-                .of_block(index as u32)
-                .is_some_and(|call| pass.void_callee(call).is_some())
-    });
+    let mut tails = Vec::new();
+    let mut tail_result = false;
+    for (index, block) in function.blocks.iter().enumerate() {
+        if !matches!(block.term, Terminator::TailCall { .. }) {
+            continue;
+        }
+        let call = table.of_block(index as u32);
+        match call.and_then(|call| pass.void_callee(call)) {
+            Some(callee) if callee.from_body && pass.asks_code => tails.push(index as u32),
+            Some(_) => {}
+            None => tail_result = true,
+        }
+        if tail_result && !pass.asks_code {
+            break;
+        }
+    }
     let results = table
         .calls
         .iter()
@@ -1740,7 +1799,8 @@ pub fn void_call_results(
         .collect();
     VoidResults {
         results,
-        tail_result: !tails_void,
+        tail_result,
+        tails,
     }
 }
 
@@ -1969,7 +2029,7 @@ impl<'a> Pass<'a> {
                 continue;
             };
             prototyped.insert(call.instruction);
-            let (params, _, variadic) = self.types(signature);
+            let (params, variadic) = (self.declared_parameters(signature), signature.is_variadic());
             let fixed = mapping == Mapping::ByIndex && !variadic && params.len() == call.args.len();
             let placed = self.placed(call, mapping, &params);
             for (index, (_, ty)) in params.into_iter().take(placed).enumerate() {
@@ -2012,7 +2072,11 @@ impl<'a> Pass<'a> {
                     from_body: false,
                 });
             }
-            let body = self.body_of(call)?;
+            let body = self.body_of(call);
+            if body.is_none_or(|body| body.returns == BodyReturn::Unknown) {
+                return self.leaves_nothing(call);
+            }
+            let body = body?;
             let x86_64 = matches!(
                 self.convention,
                 Some(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
@@ -2026,8 +2090,7 @@ impl<'a> Pass<'a> {
                 from_body: true,
             });
         };
-        let (_, ret, _) = self.types(signature);
-        if ret.is_some() {
+        if !signature.is_void() {
             return None;
         }
         Some(VoidCallee {
@@ -2037,6 +2100,28 @@ impl<'a> Pass<'a> {
             },
             by_symbol: source == ProtoSource::Symbol,
             from_body: false,
+        })
+    }
+
+    /// The callee of a call whose result the function hands on, where its code
+    /// shows that it returns nothing (`void_callees`). Its text says nothing of
+    /// that where it ends in a jump to an import: the graph goes on into the
+    /// stub and is not whole there, and a text is asked of a whole graph alone.
+    /// It does not look behind its own callees either.
+    fn leaves_nothing(&self, call: &RecoveredCall) -> Option<VoidCallee> {
+        if !self.asks_code || !call.tail && !self.is_returned(call) {
+            return None;
+        }
+        let target = self.body_target(call)?;
+        // What a callee keeps in the register is a value of the function.
+        let left = self.callees.no_result(target, self.runtime_names)?;
+        (left == NoResult::Leftover).then(|| VoidCallee {
+            name: call
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("sub_{target:x}")),
+            by_symbol: false,
+            from_body: true,
         })
     }
 
@@ -2064,12 +2149,45 @@ impl<'a> Pass<'a> {
             (None, None) => return false,
         };
         self.callees.declared_void(&callee)
+            || self.runtime_names && self.callees.runtime_void(&callee)
     }
 
     /// Whether `call` is a tail call that hands on the address its callee
     /// writes the result to (`super::result_addresses`).
     fn result_through_x8(&self, call: &RecoveredCall) -> bool {
         self.void_tails && call.tail && call.result_address().is_some()
+    }
+
+    /// Whether what `call` leaves in the result register is what the function
+    /// itself returns there: the call is its last, or its result goes to a
+    /// return, through joins at most. `returned` keeps the values that do.
+    fn hands_on(&self, call: &RecoveredCall) -> bool {
+        self.void_exports && (call.tail || self.is_returned(call))
+    }
+
+    /// Whether the result of `call` goes to a return, through joins at most.
+    fn is_returned(&self, call: &RecoveredCall) -> bool {
+        let returned = self.returned.get_or_init(|| {
+            let mut found = BTreeSet::new();
+            let mut waiting = Vec::new();
+            for block in &self.function.blocks {
+                if let Terminator::Return { values, .. } = &block.term {
+                    let integer = values
+                        .iter()
+                        .filter(|(place, _)| matches!(place, RetLoc::Integer(_)));
+                    waiting.extend(integer.map(|&(_, value)| value));
+                }
+            }
+            while let Some(value) = waiting.pop() {
+                if found.insert(value)
+                    && let Op::Phi { inputs, .. } = &self.function.value(value).op
+                {
+                    waiting.extend(inputs.iter().map(|&(_, input)| input));
+                }
+            }
+            found
+        });
+        call.result.is_some_and(|result| returned.contains(&result))
     }
 
     /// The readable-declarations layer's `void` evidence: each tail call
@@ -2133,11 +2251,13 @@ impl<'a> Pass<'a> {
             // A PLT stub says nothing of its result. The function behind it
             // is asked for that alone: another object can replace it, which
             // the text says where its X8 is shown.
-            let through_x8 =
-                |call| self.body_target(call) == Some(target) && self.result_through_x8(call);
-            let definition = Some(target).filter(|_| self.void_tails);
+            let asks = |call| {
+                self.body_target(call) == Some(target)
+                    && (self.result_through_x8(call) || self.hands_on(call))
+            };
+            let definition = Some(target).filter(|_| self.void_tails || self.void_exports);
             let definition = definition.and_then(|stub| self.callees.export_definition(stub));
-            let definition = definition.filter(|_| self.table.calls.iter().any(through_x8));
+            let definition = definition.filter(|_| self.table.calls.iter().any(asks));
             let mut body = self
                 .callees
                 .body_signature(definition.unwrap_or(target), profile);
@@ -2572,13 +2692,13 @@ impl<'a> Pass<'a> {
         &self,
         call: &RecoveredCall,
         mapping: Mapping,
-        params: &[(Option<String>, LibType)],
+        params: &[(Option<&'static str>, LibType)],
     ) -> usize {
         if mapping == Mapping::ByIndex || !self.declared_names || self.model.pointer_bytes() != 4 {
             return params.len();
         }
         let words = call.args.iter().filter(|arg| arg.float.is_none()).count();
-        let two_words = |(_, ty): &(Option<String>, LibType)| {
+        let two_words = |(_, ty): &(Option<&'static str>, LibType)| {
             ty.bytes == 8
                 || matches!(ty.class, TyClass::Signed | TyClass::Unsigned)
                     // The size of an offset depends on the library.
@@ -2621,31 +2741,30 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// The parameter and result types of a signature.
-    fn types(&self, signature: CallSig) -> (Vec<(Option<String>, LibType)>, Option<LibType>, bool) {
+    /// The names and types of the parameters of a signature.
+    fn declared_parameters(&self, signature: CallSig) -> Vec<(Option<&'static str>, LibType)> {
+        match signature {
+            CallSig::Proto(row) => row
+                .params()
+                .map(|param| {
+                    let ty = from_proto_in(param.ty, self.model, self.layouts);
+                    (param.name, ty)
+                })
+                .collect(),
+            CallSig::Known(row) => (row.params.iter())
+                .map(|(name, ty)| (Some(*name), from_known(ty)))
+                .collect(),
+        }
+    }
+
+    /// The type of the result of a signature, `None` for `void`.
+    fn result_type(&self, signature: CallSig) -> Option<LibType> {
         match signature {
             CallSig::Proto(row) => {
-                let params = row
-                    .params()
-                    .map(|param| {
-                        (
-                            param.name.map(str::to_owned),
-                            from_proto_in(param.ty, self.model, self.layouts),
-                        )
-                    })
-                    .collect();
                 let ret = row.return_type();
-                let ret = (!ret.is_void()).then(|| from_proto_in(ret, self.model, self.layouts));
-                (params, ret, row.is_variadic())
+                (!ret.is_void()).then(|| from_proto_in(ret, self.model, self.layouts))
             }
-            CallSig::Known(row) => (
-                row.params
-                    .iter()
-                    .map(|(name, ty)| (Some((*name).to_owned()), from_known(ty)))
-                    .collect(),
-                row.ret.as_ref().map(from_known),
-                row.variadic,
-            ),
+            CallSig::Known(row) => row.ret.as_ref().map(from_known),
         }
     }
 
@@ -2660,7 +2779,7 @@ impl<'a> Pass<'a> {
         facts: &mut BTreeMap<ValueId, Vec<Fact>>,
         slots: &mut BTreeMap<Slot, Vec<Fact>>,
     ) {
-        let (params, ret, _variadic) = self.types(signature);
+        let params = self.declared_parameters(signature);
         let placed = self.placed(call, mapping, &params);
         for (index, (name, ty)) in params.into_iter().take(placed).enumerate() {
             // A floating-point parameter takes no integer location: the
@@ -2678,7 +2797,9 @@ impl<'a> Pass<'a> {
             let ty = Rc::new(ty);
             self.argument_fact(value, &ty, source, &via, &role, facts, slots);
         }
-        if let (Some(ret), Some(result)) = (ret, call.result) {
+        if let Some(result) = call.result
+            && let Some(ret) = self.result_type(signature)
+        {
             let fact = Fact {
                 ty: Rc::new(ret),
                 source,
@@ -2834,11 +2955,11 @@ impl<'a> Pass<'a> {
         if row.is_unprototyped() {
             return;
         }
-        let params: Vec<(Option<String>, LibType)> = row
+        let params: Vec<(Option<&'static str>, LibType)> = row
             .params()
             .map(|param| {
                 (
-                    param.name.map(str::to_owned),
+                    param.name,
                     from_proto_in(param.ty, self.model, self.layouts),
                 )
             })
@@ -2854,7 +2975,7 @@ impl<'a> Pass<'a> {
         let Some((signature, _)) = self.own_symbol_signature() else {
             return;
         };
-        let (params, _, _) = self.types(signature);
+        let params = self.declared_parameters(signature);
         let via = match signature {
             CallSig::Proto(row) => row.symbol(),
             CallSig::Known(row) => row.name,
@@ -2873,8 +2994,7 @@ impl<'a> Pass<'a> {
     /// (readable-declarations layer).
     fn own_void(&self) -> Option<String> {
         let (signature, name) = self.own_symbol_signature()?;
-        let (_, ret, _) = self.types(signature);
-        ret.is_none().then_some(name)
+        signature.is_void().then_some(name)
     }
 
     /// Facts for the entry values of the parameter registers of a declaration
@@ -2882,7 +3002,7 @@ impl<'a> Pass<'a> {
     fn own_parameters(
         &self,
         symbol: &str,
-        params: Vec<(Option<String>, LibType)>,
+        params: Vec<(Option<&'static str>, LibType)>,
         source: ProtoSource,
         facts: &mut BTreeMap<ValueId, Vec<Fact>>,
     ) {
@@ -3677,7 +3797,7 @@ impl<'a> Pass<'a> {
                         });
                         continue;
                     };
-                    let (_, ret, _) = self.types(signature);
+                    let ret = self.result_type(signature);
                     let via: Rc<str> = match signature {
                         CallSig::Proto(row) => row.symbol().into(),
                         CallSig::Known(row) => row.name.into(),
@@ -3784,8 +3904,7 @@ impl<'a> Pass<'a> {
             return None;
         }
         let (signature, _, source) = self.signature(recovered)?;
-        let (_, ret, _) = self.types(signature);
-        let ret = ret?;
+        let ret = self.result_type(signature)?;
         if !matches!(ret.class, TyClass::Unsigned | TyClass::Signed)
             || u16::from(ret.bytes) * 8 >= self.value(value).bits
         {
@@ -3823,7 +3942,7 @@ impl<'a> Pass<'a> {
             let Some((signature, mapping, _)) = self.signature(call) else {
                 continue;
             };
-            let (params, _, _) = self.types(signature);
+            let params = self.declared_parameters(signature);
             let placed = self.placed(call, mapping, &params);
             for (index, (_, ty)) in params.into_iter().take(placed).enumerate() {
                 if mapping == Mapping::ByPlace && matches!(ty.class, TyClass::Other) {

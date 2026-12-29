@@ -2401,3 +2401,109 @@ fn a_result_every_caller_drops_is_shown_where_the_body_makes_it() {
     assert!(text.contains("overwrites the result registers"), "{text}");
     assert_eq!(text, before.decompilation.text());
 }
+
+/// Code of functions that call each other at random, in which every way a
+/// body can treat RAX occurs, and the addresses behind its calls.
+fn random_bodies(seed: u64) -> (Vec<u8>, Vec<u64>) {
+    let mut state = seed | 1;
+    let mut random = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) as usize % below
+    };
+    const FUNCTIONS: usize = 40;
+    const SIZE: usize = 48;
+    let mut bytes = vec![0xc3; FUNCTIONS * SIZE];
+    let mut behind = Vec::new();
+    for function in 0..FUNCTIONS {
+        let start = function * SIZE;
+        let mut at = start;
+        while at < start + SIZE - 8 {
+            let code: Vec<u8> = match random(12) {
+                0..=6 => {
+                    let to = random(FUNCTIONS) * SIZE;
+                    behind.push(0x1000 + at as u64 + 5);
+                    let away = to as i32 - (at as i32 + 5);
+                    std::iter::once(0xe8).chain(away.to_le_bytes()).collect()
+                }
+                // xor eax, eax; and eax, 0; mov ecx, eax; je over a return
+                7 if random(3) == 0 => vec![0x31, 0xc0],
+                8 if random(3) == 0 => vec![0x83, 0xe0, 0x00],
+                9 if random(9) == 0 => vec![0x89, 0xc1],
+                10 => vec![0x74, 0x01, 0xc3],
+                11 if random(3) == 0 => vec![0xc3],
+                // Runs on into the next function.
+                _ => vec![0x90],
+            };
+            bytes[at..at + code.len()].copy_from_slice(&code);
+            at += code.len();
+        }
+        if random(2) == 0 {
+            bytes[at..start + SIZE].fill(0x90);
+        }
+    }
+    (bytes, behind)
+}
+
+#[test]
+fn kept_bodies_change_no_answer() {
+    let (mut kept, mut answered, mut both) = (0, 0, 0);
+    for seed in 1..=300 {
+        let (bytes, behind) = random_bodies(seed * 0x9e37_79b9);
+        let segments = || vec![(0x1000, bytes.clone())];
+        let plain = CallerIndex::scan(segments(), &[], None, 0);
+        let keeping = CallerIndex::scan(segments(), &[], None, 0);
+        for _ in 0..MANY_LONG_WALKS.end {
+            keeping.bodies.count_long(behind.len());
+        }
+        assert!(keeping.bodies.active() && !plain.bodies.active());
+        // The second time everything is kept, and it is asked in the other
+        // order.
+        for &next in behind.iter().chain(behind.iter().rev()) {
+            let expected = plain.after_call(next);
+            assert_eq!(keeping.after_call(next), expected, "{seed} {next:#x}");
+            let returns = |index: &CallerIndex| {
+                let mut returns = Vec::new();
+                let factory = &mut InstructionInfoFactory::new();
+                let callees = &mut Followed::default();
+                let found = index.walk_handing_on(next, false, factory, callees, &mut returns);
+                (found, returns)
+            };
+            assert_eq!(returns(&keeping), returns(&plain), "{seed} {next:#x}");
+            answered += usize::from(expected.is_some());
+        }
+        for function in 0..40 {
+            if let Some((_, same)) = keeping.bodies.get(0x1000 + 48 * function) {
+                kept += 1;
+                both += usize::from(same);
+            }
+        }
+    }
+    // Bodies of both kinds, and calls with an answer and without.
+    assert!(both > 1000 && kept - both > 1000, "{both} of {kept}");
+    assert!(answered > 1000, "{answered}");
+}
+
+#[test]
+fn a_file_of_calls_walks_each_body_a_few_times() {
+    // Every body runs on through the calls of all bodies behind it, and each
+    // of those is followed.
+    const COUNT: usize = 1500;
+    let mut bytes = Vec::new();
+    for index in 0..COUNT {
+        let away = 5 * ((index * 149 + 7) % COUNT) as i32 - 5 * (index as i32 + 1);
+        bytes.push(0xe8);
+        bytes.extend(away.to_le_bytes());
+    }
+    bytes.push(0xc3);
+    let index = CallerIndex::scan(vec![(0x1000, bytes)], &[], None, 0);
+    let before = BODY_WALKS.replace(0);
+    for call in 0..100 {
+        assert_eq!(index.after_call(0x1005 + 5 * call), None);
+    }
+    let walks = BODY_WALKS.replace(before);
+    // Without the kept answers 150,000: each of the 1,500 bodies for each of
+    // the 100 calls.
+    assert!(walks <= 4 * COUNT, "{walks} walks of {COUNT} bodies");
+}

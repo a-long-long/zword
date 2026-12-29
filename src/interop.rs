@@ -176,7 +176,7 @@ pub fn image_facts(
                 .unwrap_or(0)
                 & !0xfff
         }
-        Details::Gba => loaded
+        Details::Gba | Details::Dos => loaded
             .iter()
             .filter_map(|region| region.address)
             .min()

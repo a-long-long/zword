@@ -22,6 +22,14 @@
 //! Only the 32- and 64-bit forms are printed so: they write the whole
 //! register (a 32-bit write clears the upper half), where the 8- and 16-bit
 //! forms keep the register's upper bits, which the operator would not show.
+//!
+//! A 32-bit result is a `uint32_t` where it is given to a variable, which has
+//! the register's type. Printed in place of the variable it is that 64-bit
+//! register itself (outputs of 0.2.7): `(uint64_t)((uint32_t)a % (uint32_t)b) *
+//! k`, because in the narrower type C would lose the upper half of the product.
+//! A reader that needs no more than the number says so first
+//! (`Printer::number_of`), and the result stays a `uint32_t` for it.
+//!
 //! - **Other intrinsics.** A result is named in the intrinsic's own name
 //!   (`__x86_float_bits32_add__xmm0(...)`) instead of a member access on
 //!   the call, and several results are written through pointers listed
@@ -325,10 +333,82 @@ impl Printer<'_> {
         self.print_low(line, side, bits, min, false);
     }
 
+    /// Whether `id` prints as a 32-bit x86 division or multiplication in place
+    /// of the 64-bit register that holds its result.
+    fn narrow_result(&self, id: ValueId) -> bool {
+        if !self.outputs_027 || self.folded.is_empty() || self.bits(id) != 64 {
+            return false;
+        }
+        let Some(var) = self.tree.var(id) else {
+            return false;
+        };
+        let folded = self.folded.iter().find(|&&(folded, ..)| folded == var);
+        let Some(&(_, effect, _)) = folded else {
+            return false;
+        };
+        let Op::Intrinsic { name, .. } = self.function.value(effect).op else {
+            return false;
+        };
+        let Some(IntrinsicDef::Effect { effect, .. }) = self.function.intrinsics.get(name as usize)
+        else {
+            return false;
+        };
+        matches!(
+            effect.as_ref(),
+            Effect::X86Divide { bits: 32, .. } | Effect::X86WideMultiply { bits: 32, .. }
+        )
+    }
+
+    /// Say that the reader about to print `id` needs its number alone, not a
+    /// type as wide as the register: C converts it to the type of what it is
+    /// given to or computed with, or no more than its low 32 bits are read.
+    pub(super) fn number_of(&mut self, id: ValueId) {
+        if self.narrow_result(id) {
+            self.number_read = self.tree.var(id);
+        }
+    }
+
+    /// Which operands of the operation `id` C converts to the operation's type
+    /// because the other one has it, when one is a 32-bit result printed in
+    /// place ([`Self::number_of`]). `whole` says of an operand that is none
+    /// whether its text has the operation's type. Of two such results one has
+    /// to be printed in that type.
+    pub(super) fn converted_sides(
+        &self,
+        id: ValueId,
+        left: ValueId,
+        right: ValueId,
+        whole: impl Fn(&Self, ValueId) -> bool,
+    ) -> (bool, bool) {
+        let narrow = (self.narrow_result(left), self.narrow_result(right));
+        if !matches!(
+            self.function.value(id).op,
+            Op::Bin(
+                BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::Multiply
+                    | BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Xor,
+                ..
+            )
+        ) {
+            return (false, false);
+        }
+        match narrow {
+            (false, false) => (false, false),
+            (true, false) => (whole(self, right), false),
+            (false, true) => (false, whole(self, left)),
+            (true, true) => (false, true),
+        }
+    }
+
     /// An x86 division or multiplication with one result printed as the C
     /// operator that computes it exactly (see the module documentation).
-    /// `false`, with nothing printed, when the operation has no such form;
-    /// the caller then prints the intrinsic.
+    /// `whole`: the result is read as the 64-bit register a 32-bit operation
+    /// sets. `false`, with nothing printed, when the operation has no such
+    /// form; the caller then prints the intrinsic.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn exact_x86_effect(
         &mut self,
         line: &mut Line,
@@ -337,12 +417,21 @@ impl Printer<'_> {
         reads: &[crate::decompile::hir::VarId],
         args: &[ValueId],
         result: &str,
+        whole: bool,
     ) -> bool {
         if !self.valid_c {
             return false;
         }
         let start = line.text.len();
         let tokens = line.tokens.len();
+        // The type the result is printed in. An operation of unsigned numbers
+        // needs no cut to 32 bits before it is extended.
+        let typed = |bits: u16, unsigned: bool| match (bits, whole) {
+            (32, true) if unsigned => "(uint64_t)",
+            (32, true) => "(uint64_t)(uint32_t)",
+            (32, false) => "(uint32_t)",
+            _ => "(uint64_t)",
+        };
         let printed = match *effect {
             Effect::X86Divide {
                 ref divisor,
@@ -377,7 +466,7 @@ impl Printer<'_> {
                 if !self.extends_dividend(low, high, bits, signed) {
                     return false;
                 }
-                let _ = write!(line.text, "(uint{bits}_t)(");
+                let _ = write!(line.text, "{}(", typed(bits, !signed));
                 self.typed_low(line, low, bits, signed);
                 line.text.push_str(operator);
                 let printed = self.typed_source(line, id, divisor, bits, signed, reads, args);
@@ -407,7 +496,7 @@ impl Printer<'_> {
                 match (result, bits) {
                     // The low half: the product modulo 2^bits.
                     (name, 32 | 64) if name == pair.low.root.as_str() => {
-                        let _ = write!(line.text, "(uint{bits}_t)(");
+                        let _ = write!(line.text, "{}(", typed(bits, true));
                         self.typed_low(line, low, bits, false);
                         line.text.push_str(" * ");
                         let printed =
@@ -424,7 +513,7 @@ impl Printer<'_> {
                             (_, false) => ("uint64_t", "uint32_t"),
                             (_, true) => ("int64_t", "int32_t"),
                         };
-                        let _ = write!(line.text, "(uint{bits}_t)((({wide})({narrow})");
+                        let _ = write!(line.text, "{}((({wide})({narrow})", typed(bits, !signed));
                         self.operand(line, low, UNARY);
                         let _ = write!(line.text, " * ({wide})");
                         let printed =

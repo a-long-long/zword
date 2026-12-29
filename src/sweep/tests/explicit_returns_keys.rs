@@ -65,9 +65,9 @@ fn only_the_elf_arm_and_game_boy_advance_names_carry_explicit_returns() {
             SnapshotCpu::FilesetStarts,
             SnapshotCpu::FilesetX1,
         ] {
-            // The request of one-function commands, which some new plans carry
-            // since 0.2.6, has every layer and says nothing about a name.
-            let key = cpu.own_rendering_key(&name);
+            // The request of one-function commands, which new plans carry, has
+            // every layer and says nothing about a name.
+            let key = cpu.outputs_026_rendering_key(&name);
             let carried = key.semantic_profile & BIT != 0;
             assert!(
                 !carried || carrying.contains(&key.name.as_str()),
@@ -91,7 +91,7 @@ fn only_the_elf_arm_and_game_boy_advance_names_carry_explicit_returns() {
         }
     }
     assert_eq!(found, carrying.len());
-    let thumb = thumb_calls_key();
+    let thumb = outputs_025_thumb_calls_key();
     assert_eq!(thumb.name, ARM32_ELF_CORE_SWEEP_PROFILE);
     assert_ne!(thumb.semantic_profile & BIT, 0);
     for key in [prelinked_key(), fileset_starts_key(), fileset_x1_ldg_key()] {
@@ -201,7 +201,7 @@ fn a_one_function_request_selects_explicit_returns_where_the_sweep_key_carries_t
                     let bytes = elf(class, data, machine, kind, code);
                     fs::write(&path, &bytes)?;
                     let (name, _, cpu) = snapshot_sweep_profile(&root, &path)?;
-                    let carried = cpu.own_rendering_key(name).semantic_profile & BIT != 0;
+                    let carried = cpu.outputs_026_rendering_key(name).semantic_profile & BIT != 0;
                     let expected = matches!((machine, class, data), (183, 2, 1) | (40, 1, 1));
                     assert_eq!(carried, expected, "{at}: {name}");
                     let Ok(image) = Image::open_snapshot_bytes(&path, bytes.into()) else {

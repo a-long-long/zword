@@ -401,8 +401,20 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.declared_void(callee)
     }
 
-    fn no_result(&self, address: u64) -> Option<super::void_callees::NoResult> {
-        self.inner.no_result(address)
+    fn runtime_void(&self, callee: &Callee<'_>) -> bool {
+        self.inner.runtime_void(callee)
+    }
+
+    fn no_result(&self, address: u64, runtime: bool) -> Option<super::void_callees::NoResult> {
+        self.inner.no_result(address, runtime)
+    }
+
+    fn keeps_result(&self, address: u64, runtime: bool) -> bool {
+        self.inner.keeps_result(address, runtime)
+    }
+
+    fn keeps_registers(&self, address: u64, asked: u32) -> u32 {
+        self.inner.keeps_registers(address, asked)
     }
 
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
@@ -551,6 +563,10 @@ impl CalleeSource for ElfPltExports<'_> {
 
     fn guarded_reads(&self, address: u64, convention: CallConvention) -> Option<(u32, bool)> {
         self.inner.guarded_reads(address, convention)
+    }
+
+    fn list_reads(&self, address: u64, convention: CallConvention, wanted: u32) -> Option<u32> {
+        self.inner.list_reads(address, convention, wanted)
     }
 
     fn used_reads(
@@ -935,14 +951,21 @@ mod tests {
                 names.as_ref(),
             );
             assert_eq!(old.profile.id ^ prior.profile.id, 1 << 103);
-            // Bits 60, 89 and 98 select every ELF x86-64 graph; these names
-            // are C's.
+            // Bits 60, 88, 89 and 98 select every ELF x86-64 graph; these
+            // names are C's.
             assert_eq!(
                 now.profile.id ^ prior.profile.id,
-                (1 << 105) | (1 << 98) | (1 << 60) | (1 << 89)
+                (1 << 105) | (1 << 98) | (1 << 60) | (1 << 88) | (1 << 89)
             );
-            assert_eq!(prior.decompilation.text(), now.decompilation.text());
             let old_text = old.decompilation.text();
+            // Bit 88 reads the code of `fgetc` for a call that no signature
+            // counts. (`weak` and `ifunc` change the symbol of `getc`.)
+            let read = !matches!(case, "exact" | "import");
+            if read {
+                assert_eq!(prior.decompilation.text(), old_text, "{case}");
+            } else {
+                assert_eq!(prior.decompilation.text(), now.decompilation.text());
+            }
             if case == "import" {
                 assert!(old_text.contains("strdup(rdi)"), "{old_text}");
             } else {
@@ -952,7 +975,12 @@ mod tests {
                 );
             }
             let text = now.decompilation.text();
-            if case != "exact" {
+            if read {
+                assert!(
+                    text.contains("fgetc(rdi /* , more arguments unknown */)"),
+                    "{case}: {text}"
+                );
+            } else if case != "exact" {
                 assert_eq!(text, old_text, "{case}");
             } else {
                 assert!(
@@ -1038,11 +1066,11 @@ mod tests {
                 names.as_ref(),
             );
             assert_eq!(old.profile.id ^ prior.profile.id, 1 << 103);
-            // Bits 60, 89 and 98 select every ELF x86-64 graph; these names
-            // are C's.
+            // Bits 60, 88, 89 and 98 select every ELF x86-64 graph; these
+            // names are C's.
             assert_eq!(
                 now.profile.id ^ prior.profile.id,
-                (1 << 105) | (1 << 98) | (1 << 60) | (1 << 89)
+                (1 << 105) | (1 << 98) | (1 << 60) | (1 << 88) | (1 << 89)
             );
             assert_eq!(prior.decompilation.text(), now.decompilation.text());
             let old_text = old.decompilation.text();

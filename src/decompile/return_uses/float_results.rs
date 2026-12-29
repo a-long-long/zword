@@ -98,8 +98,8 @@ use super::super::hir::{
 use super::super::id_hash::{InputSet, keep};
 use super::super::protos;
 use super::{
-    CallerIndex, Kept, MAX_CALL_SITES, MAX_HANDED_ON_DEPTH, MAX_JUMPS, MAX_STEPS, Mode, RAX,
-    STATUS_WORD, near_target,
+    CallerIndex, Followed, Kept, MAX_CALL_SITES, MAX_HANDED_ON_DEPTH, MAX_JUMPS, MAX_STEPS, Mode,
+    RAX, STATUS_WORD, near_target,
 };
 
 mod callers;
@@ -1220,7 +1220,7 @@ impl CallerIndex {
                 false,
                 0,
                 &mut InstructionInfoFactory::new(),
-                &mut again.clone(),
+                &mut Followed::given(again.clone()),
                 Some(&mut returns),
             )?;
             returns.sort_unstable();

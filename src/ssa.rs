@@ -1581,7 +1581,7 @@ fn x86_core_access(
         Effect::X86CountBranch {
             counter, zero_flag, ..
         } => {
-            if !count_branch_counter(counter) {
+            if !crate::ir::is_loop_counter(counter) {
                 return Err(SsaIssue::SourceSchema);
             }
             access.reads.insert(register(&counter.root));
@@ -1739,6 +1739,29 @@ fn x86_core_access(
                 writes.extend([Variable::Flags, Variable::Memory]);
                 access.writes = writes_from(writes);
             }
+            X86SystemOp::DosInterrupt { .. } | X86SystemOp::DosExit { .. } => {
+                access
+                    .reads
+                    .extend(op.dos_reads().into_iter().map(register));
+                access.reads.insert(Variable::Memory);
+            }
+            X86SystemOp::DosString { op: string, .. } => {
+                access
+                    .reads
+                    .extend(op.dos_reads().into_iter().map(register));
+                access
+                    .reads
+                    .extend([Variable::Memory, Variable::DirectionFlag]);
+                let mut writes: Vec<Variable> = op.dos_writes().into_iter().map(register).collect();
+                if string.writes_memory() {
+                    writes.push(Variable::Memory);
+                }
+                if string.compares() {
+                    access.reads.insert(Variable::Flags);
+                    writes.push(Variable::Flags);
+                }
+                access.writes = writes_from(writes);
+            }
             X86SystemOp::Breakpoint
             | X86SystemOp::UndefinedOpcode
             | X86SystemOp::Halt
@@ -1771,23 +1794,6 @@ pub(crate) fn register(root: &str) -> Variable {
         },
         None => Variable::Register { root: root.into() },
     }
-}
-
-/// Whether a count branch (`jcxz`, `loop`, `loope`, `loopne`) counts in a
-/// counter this pipeline models.
-///
-/// The 64-bit forms count in `rcx` and the 32-bit form in `ecx`, which
-/// share the `rcx` root; the 16-bit form used by 16-bit NE modules counts
-/// in `cx`, a root of its own. The counter has to be the whole register: a
-/// narrower one would count with its own wrap-around, which the lowering
-/// does not model.
-pub(crate) fn count_branch_counter(counter: &RegisterSlice) -> bool {
-    counter.low_bit == 0
-        && match (counter.root.as_str(), counter.bits) {
-            ("rcx", 32 | 64) => true,
-            ("cx", 16) => true,
-            _ => false,
-        }
 }
 
 fn address_reads(address: &EffectiveAddress, reads: &mut BTreeSet<Variable>) {

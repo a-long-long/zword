@@ -3,7 +3,8 @@
 # Needs GCC (x86-64), Clang and LLD (the AArch64 files are cross-linked with
 # LLD, so no AArch64 GCC or sysroot is needed). The checked files were built
 # with GCC 13.3.0, GNU ld 2.42 and Clang/LLD 18.1.3 on Ubuntu 24.04, and the
-# object of `mac-x64.rs` with Rust 1.98.1 (target x86_64-apple-darwin).
+# objects of `mac-x64.rs` with Rust 1.98.1 (targets x86_64-apple-darwin and
+# aarch64-apple-darwin).
 # Nothing of a C library is linked in: `libc_stub.c` gives the linker the
 # imported names.
 set -eu
@@ -38,14 +39,24 @@ macho="-target arm64-apple-macos13 -O1 -fno-inline -fno-builtin -nostdinc++ -fex
 clang++ $macho -DCALLEE -c -o "$tmp/callee.o" "$here/handlers.cpp"
 clang++ $macho -c -o "$tmp/caller.o" "$here/handlers.cpp"
 ld64.lld -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains -e _main -o "$out/handlers-clang-O1.macho" "$tmp/callee.o" "$tmp/caller.o" "$here/libc++.tbd"
-# The same for Intel, in C++ and in Rust.
-macho="-target x86_64-apple-macos13 -O1 -fno-inline -fno-builtin -nostdinc++ -fexceptions"
-mac="-arch x86_64 -platform_version macos 13.0 13.0 -no_uuid -no_adhoc_codesign"
-clang++ $macho -DCALLEE -c -o "$tmp/callee.o" "$here/mac-x64.cpp"
-clang++ $macho -c -o "$tmp/caller.o" "$here/mac-x64.cpp"
-ld64.lld $mac -e _main -o "$out/mac-x64-clang-O1.macho" "$tmp/callee.o" "$tmp/caller.o" "$here/libc++-x64.tbd"
-RUSTC_BOOTSTRAP=1 rustc --edition 2021 --target x86_64-apple-darwin -C opt-level=2 -C panic=unwind -C codegen-units=1 --emit=obj -o "$tmp/rust.o" "$here/mac-x64.rs"
-ld64.lld $mac -dylib -install_name @rpath/mac-x64-rust-O2.dylib -undefined dynamic_lookup -o "$out/mac-x64-rust-O2.dylib" "$tmp/rust.o"
+# The same for Intel, in C++ and in Rust, and both for AArch64.
+for name in x64 a64; do
+    case $name in
+    x64) arch=x86_64 rust=x86_64 ;;
+    a64) arch=arm64 rust=aarch64 ;;
+    esac
+    macho="-target $arch-apple-macos13 -O1 -fno-inline -fno-builtin -nostdinc++ -fexceptions"
+    mac="-arch $arch -platform_version macos 13.0 13.0 -no_uuid -no_adhoc_codesign"
+    sed "s/x86_64/$arch/g" "$here/libc++-x64.tbd" > "$tmp/libc++.tbd"
+    clang++ $macho -DCALLEE -c -o "$tmp/callee.o" "$here/mac-x64.cpp"
+    clang++ $macho -c -o "$tmp/caller.o" "$here/mac-x64.cpp"
+    ld64.lld $mac -e _main -o "$out/mac-$name-clang-O1.macho" "$tmp/callee.o" "$tmp/caller.o" "$tmp/libc++.tbd"
+    clang++ $macho -DCALLEE -c -o "$tmp/callee.o" "$here/mac-traps.cpp"
+    clang++ $macho -c -o "$tmp/caller.o" "$here/mac-traps.cpp"
+    ld64.lld $mac -e _main -o "$out/mac-$name-traps-O1.macho" "$tmp/callee.o" "$tmp/caller.o" "$tmp/libc++.tbd"
+    RUSTC_BOOTSTRAP=1 rustc --edition 2021 --target $rust-apple-darwin -C opt-level=2 -C panic=unwind -C codegen-units=1 --emit=obj -o "$tmp/rust.o" "$here/mac-x64.rs"
+    ld64.lld $mac -dylib -install_name "@rpath/mac-$name-rust-O2.dylib" -undefined dynamic_lookup -o "$out/mac-$name-rust-O2.dylib" "$tmp/rust.o"
+done
 # 32-bit ARM, as Thumb and as A32 code. The first also with its symbols.
 arm="--target=armv7-linux-gnueabihf -O2 -fPIC -mno-movt -fno-builtin -fno-optimize-sibling-calls"
 for mode in thumb arm; do

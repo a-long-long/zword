@@ -98,6 +98,7 @@ impl ZwordApp {
             self.apply_settings();
         }
         self.show_settings = open && self.show_settings;
+        self.firmware_dialog(ctx);
         let mut log = self.show_log;
         match self.tabs.get(self.active) {
             Some(tab) => status_bar::log_window(ctx, &tab.state, &mut log),

@@ -636,6 +636,62 @@ fn assert_shared_names(store: &Path, id: &str, name: &str) {
     }
 }
 
+/// The list of exports takes a search text, as that of symbols does, and the
+/// list of classes has pages and a total. A name that cannot be read makes its
+/// page partial.
+#[test]
+fn exports_are_searched_and_classes_have_pages() {
+    let main = write(&Spec::new(Arch::Arm64e, Slide::V5), "lists");
+    let files = DyldFiles::open(&main).unwrap();
+    let exports = |text: Option<&str>, exact: bool| {
+        let page = dyld_query::exports(&files, "libsystem_kernel", text, exact, 0, 64).unwrap();
+        let rows = page["exports"].as_array().unwrap().iter();
+        let names = rows.map(|row| row["name"].as_str().unwrap().to_owned());
+        let names: Vec<String> = names.collect();
+        assert_eq!(page["total"], names.len(), "{page}");
+        names
+    };
+    let all = exports(None, false);
+    assert!(all.len() > 1, "{all:?}");
+    let name = &all[0];
+    let found = exports(Some(&name.to_ascii_uppercase()), false);
+    assert!(found.contains(name) && found.len() < all.len(), "{found:?}");
+    assert_eq!(exports(Some(name), true), std::slice::from_ref(name));
+    assert!(exports(Some(&name[1..]), true).is_empty());
+    assert!(exports(Some("no such name"), false).is_empty());
+
+    let mut searched = query("libsystem_kernel");
+    searched.query = Some(name.clone());
+    let answer = |action| dyld_cli::answer(&files, action, &searched);
+    let found = answer(DyldAction::Exports).unwrap();
+    assert!(found["total"].as_u64().unwrap() < all.len() as u64);
+    for action in [DyldAction::Stubs, DyldAction::Objc] {
+        let error = answer(action).unwrap_err().to_string();
+        assert!(error.contains("takes no query"), "{error}");
+    }
+
+    let page = dyld_query::objc(&files, "libfoo", 0, 1).unwrap();
+    assert_eq!(page["status"], "complete", "{page}");
+    assert_eq!(page["classes"][0]["name"], "FooClass");
+    assert_eq!(page["class_total"], 1);
+    assert!(page["next_offset"].is_null(), "{page}");
+    let rest = dyld_query::objc(&files, "libfoo", 1, 1).unwrap();
+    assert_eq!(rest["classes"].as_array().unwrap().len(), 0, "{rest}");
+    assert_eq!(rest["class_total"], 1);
+    let _ = std::fs::remove_dir_all(main.parent().unwrap());
+
+    let mut built = build(&Spec::new(Arch::Arm64e, Slide::V5).shared_names());
+    let names = built.files.iter_mut().find(|(suffix, _)| suffix == ".04");
+    let at = (SHARED_CLASS_NAME - NAMES_REGION) as usize;
+    names.unwrap().1[at..at + 8].fill(0xff);
+    let main = built.write(&scratch("lists-damaged"), "dyld_shared_cache_test");
+    let files = DyldFiles::open(&main).unwrap();
+    let page = dyld_query::objc(&files, "libfoo", 0, 64).unwrap();
+    assert_eq!(page["status"], "partial", "{page}");
+    assert!(page["classes"][0]["name"].is_null(), "{page}");
+    let _ = std::fs::remove_dir_all(main.parent().unwrap());
+}
+
 /// Current caches keep the selectors, class names and method types of all
 /// images in a subcache of their own, and add the categories of other images
 /// to a class with a list of method lists that also lies outside of the image.
@@ -645,6 +701,10 @@ fn selection_pins_the_shared_strings_of_an_images_classes() {
         ("names-arm64e", Spec::new(Arch::Arm64e, Slide::V5)),
         ("names-arm64", Spec::new(Arch::Arm64, Slide::V2)),
         ("names-x86_64", Spec::new(Arch::X86_64, Slide::V2)),
+        (
+            "names-direct-types",
+            Spec::new(Arch::Arm64e, Slide::V5).direct_types(),
+        ),
     ] {
         let path = write(&spec.shared_names(), name);
         let store = path.parent().unwrap().join("store");
@@ -1171,8 +1231,12 @@ fn agent_queries_find_callers_callees_strings_and_objc() {
         assert_eq!(total, 1);
         assert_eq!(refs[0].selector.as_deref(), Some("doThing"));
         assert_eq!(refs[0].in_shared_table, Some(true));
-        let classes = dyld_objc::class_names(&files, &layout, 8).unwrap();
+        let (classes, total) = dyld_objc::class_names(&files, &layout, 0, 8).unwrap();
         assert_eq!(classes, [(CLASS, Some("FooClass".to_owned()))]);
+        assert_eq!(total, 1);
+        // Past the end there is nothing, and the total stays.
+        let rest = dyld_objc::class_names(&files, &layout, 1, 8).unwrap();
+        assert_eq!(rest, (Vec::new(), 1));
     }
 }
 

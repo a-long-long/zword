@@ -12,7 +12,7 @@ zword --version
 
 Then connect your agent: see [the agent quickstart](quickstart-agents.md). The rest of this page covers prebuilt archives, each platform's linker, smaller builds and tests.
 
-Keep your store when upgrading from 0.2.5. You must [prepare sweeps again](release-0.2.6.md#upgrading-a-store) to use them with 0.2.6.
+Keep your store when upgrading from 0.2.6. You must [prepare sweeps again](release-0.2.7.md#upgrading-a-store) to use them with 0.2.7.
 
 The engine includes two executables. The optional [desktop preview](#desktop-preview) is a separate download on Windows and builds from source on macOS and Linux.
 
@@ -131,9 +131,9 @@ and extraction commands work for both public and private builds.
 
 ## Desktop preview
 
-`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.6 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
+`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.7 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
 
-**Windows.** Download the separate desktop preview from the 0.2.6 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+**Windows.** Download the separate desktop preview from the 0.2.7 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 
 **macOS and Linux.** Build from source with Rust 1.98 or newer. On macOS, install the Xcode command line tools (`xcode-select --install`). On Linux, install a C linker and check the [desktop libraries and file portal](../gui/DEVELOPMENT.md#build-and-run). From the source root, build both programs into the same directory so the GUI can find the server.
 
@@ -159,7 +159,7 @@ Install both executables into `~/.cargo/bin` (on your `PATH` after a rustup inst
 cargo install --locked --path . --bin zword --bin zword-mcp
 ```
 
-Without the `--bin` options, `cargo install` also installs three developer tools (`zword-bench`, `zword-protogen`, `zword-release`) that users do not need. `cargo install` uses the `release` profile. The release workflow uses the `dist` profile, which enables fat LTO, one codegen unit and stripping. In an earlier Linux x86-64 trial this reduced the two executable sizes by 30% and 39% and increased one-CPU build time from 12.5 to 17 minutes. For your build, keep the toolchain and options fixed, time clean builds of each profile and compare the size of each corresponding executable.
+Without the `--bin` options, `cargo install` also installs four developer tools (`zword-bench`, `zword-capsule`, `zword-protogen`, `zword-release`) that users do not need. `cargo install` uses the `release` profile. The release workflow uses the `dist` profile, which enables fat LTO, one codegen unit and stripping. In an earlier Linux x86-64 trial this reduced the two executable sizes by 30% and 39% and increased one-CPU build time from 12.5 to 17 minutes. For your build, keep the toolchain and options fixed, time clean builds of each profile and compare the size of each corresponding executable.
 
 ```sh
 cargo build --locked --profile dist --bin zword --bin zword-mcp
@@ -188,7 +188,7 @@ Record `build-info.json` and the hashes of both executables before a comparison.
 Check the build:
 
 ```sh
-zword --version       # zword 0.2.6 (commit <12 hex digits>, <target triple>)
+zword --version       # zword 0.2.7 (commit <12 hex digits>, <target triple>)
 zword-mcp --version
 ```
 

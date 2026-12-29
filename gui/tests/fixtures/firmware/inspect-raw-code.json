@@ -1,0 +1,94 @@
+{
+ "iboot": {
+  "architecture": "aarch64",
+  "architecture_basis": "first_instruction",
+  "banner": null,
+  "base": {
+   "base": 6442565632,
+   "candidates": [
+    {
+     "base": 6442565632,
+     "in_image_pointers": 6,
+     "sources": [
+      "self_relocation_compare",
+      "string_pointer_vote"
+     ],
+     "string_votes": 5
+    }
+   ],
+   "confidence": "high",
+   "evidence": [
+    {
+     "adr_offset": 1024,
+     "compare_offset": 1032,
+     "kind": "self_relocation_compare",
+     "literal_load_offset": 1028,
+     "literal_offset": 2048,
+     "value": 6442565632
+    },
+    {
+     "kind": "string_pointer_vote",
+     "runner_up_votes": 1,
+     "votes": 5
+    },
+    {
+     "aligned_words": 1024,
+     "in_image_pointers": 6,
+     "kind": "pointer_density"
+    }
+   ],
+   "state": "inferred"
+  },
+  "entry_address": "0x18001c000",
+  "layout": {
+   "code_end": "0x1000",
+   "code_like_pages": 0,
+   "data_like_pages": 2,
+   "pages_examined": 2,
+   "segments": [
+    {
+     "executable": true,
+     "name": "__TEXT",
+     "offset": 0,
+     "size": 4096,
+     "writable": false
+    },
+    {
+     "executable": false,
+     "name": "__DATA",
+     "offset": 4096,
+     "size": 4096,
+     "writable": true
+    }
+   ],
+   "state": "inferred_layout"
+  },
+  "notes": [
+   "No iBoot-family banner at 0x200 or 0x280; treated as a generic raw image."
+  ],
+  "reset_offset": 1024,
+  "size": 8192,
+  "status": "complete"
+ },
+ "input_binary_id": "efc5903dbc4c4bc47b2654d17e4ba61d9eecdc40291d4b7e10e5049b8f957ab6",
+ "input_size": 8192,
+ "origin": {
+  "container": "raw",
+  "transform": "none"
+ },
+ "payload_kind": "raw_code",
+ "payload_size": 8192,
+ "status": "complete",
+ "symbol_summary": {
+  "commands": 0,
+  "env_defaults": 0,
+  "function_labels": 0,
+  "note": "Labels are inferred; page them with the iboot-symbols operation.",
+  "source_paths": 0,
+  "tasks": 0,
+  "unsupported": [
+   "device_driver_tables",
+   "image4_callback_tables"
+  ]
+ }
+}

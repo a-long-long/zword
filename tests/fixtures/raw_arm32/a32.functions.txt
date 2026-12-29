@@ -1,0 +1,14 @@
+20040000 arm _start
+20040010 arm reset
+20040100 arm main
+2004016c arm callback
+20040178 arm length
+200401a0 arm hash
+200401d8 arm mix
+2004022c arm on_read
+20040250 arm on_write
+2004028c arm on_reset
+200402b4 arm on_error
+200402f4 arm apply
+20040328 arm leftover
+20040388 arm leftover_too

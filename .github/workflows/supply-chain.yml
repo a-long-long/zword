@@ -1,9 +1,10 @@
 name: Supply chain
 
 # Dependency checks shared by CI and the release workflow. A release build
-# needs this job, so a release cannot be cut while the lock file has a known
+# needs this job, so a release cannot be cut while a lock file has a known
 # advisory, an unmaintained or yanked crate, a source other than crates.io,
-# or a licence outside the allowed set (deny.toml).
+# or a licence outside the allowed set. The engine and the desktop app (gui/)
+# each have a lock file and a policy of their own: deny.toml, gui/deny.toml.
 
 on:
   workflow_call:
@@ -77,4 +78,32 @@ jobs:
               exit 1
             fi
             echo "::warning::cargo deny reported findings for this build-only commit"
+          fi
+      - name: The desktop app's own lock file (cargo audit, cargo deny)
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          if [[ ! -f gui/deny.toml ]]; then
+            if [[ "$GATE" == true ]]; then
+              echo "gui/deny.toml is missing" >&2
+              exit 1
+            fi
+            echo "::warning::this build-only commit predates gui/deny.toml"
+            exit 0
+          fi
+          # Unmaintained crates are left to cargo deny here: gui/deny.toml
+          # names each exception with its reason, and cargo audit would need
+          # the same list a second time.
+          failed=false
+          "$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit" audit \
+            --db "$RUNNER_TEMP/rustsec-advisory-db" --file gui/Cargo.lock \
+            --deny unsound --deny yanked || failed=true
+          "$RUNNER_TEMP/cargo-deny/bin/cargo-deny" --locked --manifest-path gui/Cargo.toml \
+            check advisories bans sources licenses || failed=true
+          if [[ "$failed" == true ]]; then
+            if [[ "$GATE" == true ]]; then
+              exit 1
+            fi
+            echo "::warning::the desktop app's dependency checks reported findings for this build-only commit"
           fi

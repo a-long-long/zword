@@ -39,6 +39,39 @@ pub(super) fn fatal_brk(word: u32) -> bool {
         && ((0xc470..=0xc473).contains(&immediate) || immediate >> 8 == 0x55)
 }
 
+/// Whether the trap `record` of Mach-O code is one that nothing goes on behind:
+///
+/// - `UD2` on x86-64.
+/// - `BRK #1` (`__builtin_trap`) and `UDF`.
+/// - `BRK #0xc470` to `#0xc473`, a pointer that failed its authentication.
+/// - `BRK #0x5500` to `#0x5519`, a check that failed. Clang numbers 25 of them
+///   from 0 (`LIST_SANITIZER_CHECKS`, `clang/lib/CodeGen/CodeGenFunction.h` of
+///   LLVM 18.1.3). The next number is the check of bounds that Apple's Clang
+///   makes for `-fbounds-safety`: XNU's `osfmk/kern/trap_telemetry.h` has
+///   `CLANG_ARM_TRAP_BOUND_CHK = 0x5519, /* bound check fatal trap */`.
+///
+/// Any other number may be one the program goes on behind. `INT3` and
+/// `BRK #0xf000` are what `__builtin_debugtrap` makes, and a debugger goes on
+/// there. XNU goes on behind `BRK #0xff00` to `#0xfffe` by itself, which it
+/// uses for reports (`XNU_SOFT_TRAP_START`; `handle_kernel_breakpoint` in
+/// `osfmk/arm64/sleh.c`), one of them for the same check of bounds. On x86-64
+/// it writes these as `UD1`.
+pub(super) fn ends_the_program(isa: InstructionSet, record: &InstructionRecord) -> bool {
+    let mut buffer = [0; 15];
+    let Some(bytes) = record_bytes(record, &mut buffer) else {
+        return false;
+    };
+    match isa {
+        InstructionSet::X86 => bytes == [0x0f, 0x0b],
+        InstructionSet::Aarch64 => <[u8; 4]>::try_from(bytes).is_ok_and(|bytes| {
+            let word = u32::from_le_bytes(bytes);
+            let fatal = matches!((word >> 5) & 0xffff, 1 | 0x5500..=0x5519 | 0xc470..=0xc473);
+            word >> 16 == 0 || word & 0xffe0_001f == 0xd420_0000 && fatal
+        }),
+        _ => false,
+    }
+}
+
 /// The Darwin path ends of one proof graph.
 pub(super) struct Ends {
     /// Starts of blocks that are the import stub of a function that does
@@ -184,6 +217,42 @@ mod tests {
         let blocks = [stub, other];
         assert!(ends.explains(&blocks, "unresolved indirect branch at 0x200c"));
         assert!(!ends.explains(&blocks, "unresolved indirect branch at 0x300c"));
+    }
+
+    /// What a compiler goes on behind ends no program, whatever leads to it.
+    #[test]
+    fn a_debugger_trap_ends_no_program() {
+        for (word, ends) in [
+            (0xd420_0020_u32, true), // brk #1
+            (0x0000_0000, true),     // udf #0
+            (0x0000_c471, true),     // udf #0xc471
+            (0xd438_8e20, true),     // brk #0xc471
+            (0xd42a_a000, true),     // brk #0x5500
+            (0xd42a_a320, true),     // brk #0x5519
+            (0xd42a_a340, false),    // brk #0x551a
+            (0xd42a_bfe0, false),    // brk #0x55ff
+            (0xd43e_0000, false),    // brk #0xf000
+            (0xd43f_e320, false),    // brk #0xff19
+            (0xd420_0000, false),    // brk #0
+            (0xd420_0040, false),    // brk #2
+            (0xd440_0000, false),    // hlt #0
+            (0xd400_1001, false),    // svc #0x80
+        ] {
+            let record = record(0x1000, word, "trap");
+            assert_eq!(
+                ends_the_program(InstructionSet::Aarch64, &record),
+                ends,
+                "{word:08x}"
+            );
+        }
+        for (bytes, ends) in [("0f0b", true), ("cc", false), ("cd29", false)] {
+            let record = InstructionRecord {
+                size: u32::try_from(bytes.len() / 2).unwrap(),
+                bytes: RecordBytes::from_hex(bytes).unwrap(),
+                ..record(0x1000, 0, "trap")
+            };
+            assert_eq!(ends_the_program(InstructionSet::X86, &record), ends);
+        }
     }
 
     #[test]

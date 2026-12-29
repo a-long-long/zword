@@ -620,6 +620,7 @@ impl SymbolReader<'_> {
     fn definition(&mut self, symbol: u32, name: &str) -> Option<ElfSlotDefinition> {
         const STT_FUNC: u8 = 2;
         const STT_GNU_IFUNC: u8 = 10;
+        const STB_WEAK: u8 = 2;
         let (layout, endian) = (self.layout, self.endian);
         let bytes = self.row(symbol)?;
         // st_info, st_other and st_shndx; st_value.
@@ -630,6 +631,7 @@ impl SymbolReader<'_> {
         );
         // STV_DEFAULT.
         let interposable = bytes[kind + 1] & 3 == 0;
+        let weak = bytes[kind] >> 4 == STB_WEAK;
         let kind = bytes[kind] & 0xf;
         if section == 0 || !matches!(kind, STT_FUNC | STT_GNU_IFUNC) {
             return None;
@@ -647,6 +649,7 @@ impl SymbolReader<'_> {
             address,
             interposable,
             ifunc: kind == STT_GNU_IFUNC,
+            weak,
         })
     }
 }
@@ -742,6 +745,7 @@ mod tests {
             address: u64::from(code),
             interposable: true,
             ifunc: false,
+            weak: false,
         };
         assert_eq!(definitions(&own), BTreeMap::from([(0x201c, expected)]));
         own[row + 4..row + 8].copy_from_slice(&0x2014_u32.to_le_bytes());

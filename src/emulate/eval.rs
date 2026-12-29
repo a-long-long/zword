@@ -1195,7 +1195,10 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 return Err(match op {
                     X86SystemOp::Syscall
                     | X86SystemOp::LinuxSystemCall
-                    | X86SystemOp::WindowsSystemCall => Stop::SystemCall(format!("{op:?}")),
+                    | X86SystemOp::WindowsSystemCall
+                    | X86SystemOp::DosInterrupt { .. }
+                    | X86SystemOp::DosString { .. }
+                    | X86SystemOp::DosExit { .. } => Stop::SystemCall(format!("{op:?}")),
                     X86SystemOp::Breakpoint
                     | X86SystemOp::UndefinedOpcode
                     | X86SystemOp::Halt
@@ -1888,6 +1891,29 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     df: previous.df,
                 }
             }
+            FlagRule::X86UnsignedMultiply => {
+                let over = (left & mask(bits))
+                    .checked_mul(right & mask(bits))
+                    .is_none_or(|product| product & !mask(bits) != 0);
+                X86Flags {
+                    cf: Some(over),
+                    of: Some(over),
+                    pf: None,
+                    af: None,
+                    zf: None,
+                    sf: None,
+                    df: previous.df,
+                }
+            }
+            FlagRule::X86Undefined => X86Flags {
+                cf: None,
+                of: None,
+                pf: None,
+                af: None,
+                zf: None,
+                sf: None,
+                df: previous.df,
+            },
             FlagRule::X86Rotate => {
                 let masked = right & if bits == 64 { 63 } else { 31 };
                 if masked == 0 {

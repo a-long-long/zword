@@ -890,6 +890,13 @@ fn page_from_source_bounded(
                 "A Game Boy Advance ROM has no symbol table.",
             ));
         }
+        Details::Dos => {
+            return Ok(unsupported(
+                binary_id,
+                "A DOS program has no symbol table that zword reads. Debug information behind the \
+                 load image is not read.",
+            ));
+        }
         Details::Elf(elf) => {
             if elf.relocatable {
                 address_kind = "section_offset";

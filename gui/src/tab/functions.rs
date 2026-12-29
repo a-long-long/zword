@@ -7,13 +7,12 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::Tab;
-use crate::analysis_job::stored_sweep;
+use crate::analysis_job::{SWEEP_PAGE, stored_sweep, sweep_rows};
 use crate::mcp::session::valid_binary_id;
-use crate::mcp::tools::{ListFunctions, Status, parse_address};
+use crate::mcp::tools::{ListFunctions, Status};
 use crate::remote::Remote;
 
-const PAGE_SIZE: usize = 128;
-const MAX_PAGES: usize = ListFunctions::MAX_ROWS.div_ceil(PAGE_SIZE);
+const MAX_PAGES: usize = ListFunctions::MAX_ROWS.div_ceil(SWEEP_PAGE);
 
 #[derive(Default)]
 struct Results {
@@ -129,52 +128,12 @@ fn read_statuses(
     if !valid_binary_id(&sweep) {
         return Err("Invalid stored sweep ID.".into());
     }
-    let mut offset = 0;
-    for _ in 0..MAX_PAGES {
-        let reply = call(
-            "read_sweep_page",
-            json!({
-                "binary_id": id, "sweep_id": sweep, "offset": offset,
-                "limit": PAGE_SIZE, "max_reply_bytes": 256 * 1024,
-            }),
-        )?;
-        if reply["binary_id"] != id || reply["sweep_id"] != sweep || reply["offset"] != offset {
-            return Err("Unexpected stored sweep page.".into());
-        }
-        let entries = reply["entries"]
-            .as_array()
-            .filter(|rows| rows.len() <= PAGE_SIZE)
-            .ok_or("Invalid stored sweep rows.")?;
-        for row in entries {
-            let result = row.get("result").ok_or("Missing sweep result.")?;
-            if result.is_null() {
-                continue; // Pending.
-            }
-            let address =
-                parse_address(&result["address"]).ok_or("Invalid stored function address.")?;
-            if parse_address(&row["candidate"]["address"]) != Some(address) {
-                return Err("Stored result belongs to a different function.".into());
-            }
-            // A legacy sweep can be partial even with complete pseudocode
-            // when its graph has gaps. Keep the stored result status.
-            let status = Status::parse(&result["status"]);
-            if !matches!(
-                status,
-                Status::Complete | Status::Partial | Status::Unsupported | Status::Failed
-            ) || results.rows.insert(address, status).is_some()
-            {
-                return Err("Invalid or duplicate stored function status.".into());
-            }
-        }
-        if reply["next_offset"].is_null() {
-            return Ok(results);
-        }
-        offset += entries.len();
-        if entries.is_empty() || reply["next_offset"] != offset {
-            return Err("Invalid stored sweep continuation.".into());
-        }
-    }
-    results.cut = true;
+    let (rows, cut) = sweep_rows(id, &sweep, MAX_PAGES, call)?;
+    results.cut = cut;
+    results.rows = rows
+        .into_iter()
+        .filter_map(|row| Some((row.address, row.result?.0)))
+        .collect();
     Ok(results)
 }
 

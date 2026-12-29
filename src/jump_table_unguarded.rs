@@ -24,10 +24,12 @@
 //! the guard and assumes nothing of the rows. A jump whose
 //! selector no mask bounds stays unresolved.
 
+use std::ops::Deref;
+
 use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
 
 use super::general::Facts;
-use super::{Dispatch, JumpTableEntry, JumpTableEvidence, PeSwitchProfile, decode_any};
+use super::{Dispatch, JumpTableEntry, JumpTableEvidence, decode_any};
 use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::image::Image;
 
@@ -47,13 +49,13 @@ enum Step {
 }
 
 /// The mask-bounded table that ends at the indirect jump of `block`, if
-/// any. `facts` holds the register facts of the whole function, computed on
+/// any. `facts` are the register facts of the whole function, computed on
 /// the first table whose base the jump's block does not set.
 pub(super) fn infer(
     image: &Image,
     graph: &FunctionGraph,
     block: &Block,
-    facts: &mut Option<Facts>,
+    facts: &impl Deref<Target = Facts>,
 ) -> Option<Dispatch> {
     let [setup @ .., before_jump, jump_record] = block.instructions.as_slice() else {
         return None;
@@ -126,9 +128,7 @@ pub(super) fn infer(
     // facts give it at the row load, set up before a call or another block.
     let (table, base_assumed) = match table {
         Some(table) => table,
-        None => facts
-            .get_or_insert_with(|| Facts::compute(image, graph, false, PeSwitchProfile::Original))
-            .address_at(&image.info.format, block, load_at, base)?,
+        None => facts.address_at(&image.info.format, block, load_at, base)?,
     };
     let (table_file_offset, bytes) = image.read_static_dispatch_table(table, rows * 4).ok()?;
     let jump_range = jump.ip()..jump.next_ip();

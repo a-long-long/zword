@@ -109,6 +109,22 @@ since in a text field they move by word).
   to revisit addresses in the open binary. Ctrl+G opens a hexadecimal
   address. Ctrl+F focuses the search field, and Enter opens the first matching
   function or submits the string query.
+- File > Open Firmware Image… opens a raw image as a view with an
+  architecture and a load base. The dialog runs an engine of its own, hidden
+  from agents, until it closes. It shows what `inspect` inferred, marked as
+  inferred, and tries `select` before a tab opens, so a refusal is shown in
+  the engine's words in the dialog. Typed addresses are hexadecimal, with or
+  without `0x`. "Code range (optional)" appears only if the schema of
+  `apple_firmware` has the argument `code`. The tab keeps the choice across
+  restarts of the engine and of the app and in Reopen Closed Tab. The view
+  has its own binary ID, not the SHA-256 of the file.
+- File > Save Pseudocode… writes the open function whole, also the pages not
+  loaded yet, as Copy Function gives it: with its names and comments. Save
+  All Pseudocode… does so for every function of the last finished analysis
+  and needs one (Analysis > Analyze). It reads one function after another,
+  so a large binary takes minutes; the status bar counts them, and File >
+  Cancel Saving stops it. A file is written beside its destination and then
+  renamed, so an error or a cancelled save leaves the old file or none.
 - Overview shows the open binary's format, entry point (click to open it),
   segments (click to see their first bytes), and its imports and exports
   with their libraries. Export rows with a virtual address open it. PE
@@ -203,6 +219,8 @@ Rules the code follows:
 | `initialize`, `notifications/initialized`, `tools/list` | handshake, server version |
 | `list_functions` | the function list, paged by `offset`/`next_offset`, first call by `path`, later by `binary_id` |
 | `decompile` (`compact_evidence: true`, `detail: full`) | pseudocode lines with their source instruction address, size and bytes, call sites, statuses, pins; continued by `offset` when `next_offset` is set |
+| `import_artifact`, `apple_firmware` (`inspect`, `select`) | Open Firmware Image: what the engine inferred of a raw image, then the view of it that the tab lists |
+| `list_store`, `read_sweep_page`, `decompile`, `read_decompilation_diagnostics` | Save All Pseudocode: the functions and statuses of the last finished analysis, then each text as the pane shows it, with the reasons of a partial one |
 | `read_pinned_function` | the instructions and bytes of the graph saved with the decompilation, paged by block |
 | `instructions_at` | exact citations missing from the loaded graph and linear disassembly |
 | `find_function` | the function filter: the rows a name names exactly or as pseudocode prints it |

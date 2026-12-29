@@ -23,6 +23,19 @@ pub struct PeImportTransfer {
     pub target: PeImportTarget,
 }
 
+impl PeImportTransfer {
+    /// What a DOS program as a whole says of the instruction, no import.
+    pub(crate) fn dos_program(&self) -> Option<crate::mz::Note<'_>> {
+        (self.target.table == crate::pe_metadata::PeImportTable::DosProgram).then(|| {
+            crate::mz::Note {
+                value: self.target.slot_address,
+                reason: self.target.name.as_ref().map(|reason| reason.text.as_str()),
+                facts: crate::mz::Facts::unpack(self.target.lookup_file_offset),
+            }
+        })
+    }
+}
+
 /// Whether the analysis ends a path of 32-bit PE code at the call of an
 /// import that does not return (`AnalysisProfile::Current` from 0.2.5 on, and
 /// the graphs of callees that its stack evidence is read from,

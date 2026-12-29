@@ -2711,7 +2711,13 @@ mod tests {
                     b"invalid",
                 )?;
             }
-            assert_eq!(staged.context("fresh archive")?.publish()?, None);
+            let refused = staged.context("fresh archive")?.publish_or_say()?;
+            let reason = if is_loose {
+                "one by one"
+            } else {
+                "an earlier sweep or another run"
+            };
+            assert!(refused.is_err_and(|why| why.contains(reason)));
             assert!(!output.try_exists()?);
             let checked = super::super::export_pseudocode(
                 &store.root,

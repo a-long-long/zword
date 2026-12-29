@@ -14,6 +14,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tempfile::Builder;
@@ -21,6 +22,10 @@ use tempfile::Builder;
 const COPY_BUFFER_BYTES: usize = 128 * 1024;
 const STAGE: &str = "zword-gui-import-";
 const OWNER: &str = ".zword-gui-owner-";
+/// How long the removal of a copy is tried again in all while another program
+/// (a virus scanner, an indexer) has a file of it open, and the pause between.
+const REMOVE_LIMIT: Duration = Duration::from_millis(500);
+const REMOVE_PAUSE: Duration = Duration::from_millis(50);
 
 pub(crate) struct StagedImport {
     directory: PathBuf,
@@ -219,45 +224,74 @@ impl Lease {
         ))
     }
 
+    /// Remove the copy, the marker and the folder. On a thread that may wait:
+    /// it takes up to [`REMOVE_LIMIT`] when a file stays in use.
     fn remove_owned(mut self, root: &Path, name: &str) {
-        #[cfg(windows)]
-        if crate::mcp::session::check_staging_path(root).is_err() {
-            return;
-        }
         let copy = root.join(name);
-        if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
+        let until = Instant::now() + REMOVE_LIMIT;
+        // A copy that stays in use keeps its marker, so that the next start
+        // reclaims it.
+        if retry_in_use(until, || self.remove_copy(root, &copy)).is_err() {
             return;
         }
-        let Ok((input, _)) = open_regular(&copy) else {
-            return;
-        };
-        let Ok((marker, _)) = open_regular(&self.marker) else {
-            return;
-        };
-        let Ok(proof) = self.proof(&input) else {
-            return;
-        };
+        let _ = retry_in_use(until, || fs::remove_file(&self.marker));
+        // Never recurse: another staged file or unrelated data stays.
+        let _ = retry_in_use(until, || fs::remove_dir(root));
+    }
+
+    /// Remove the copy if it is the file this lease was made for. Each try
+    /// checks all of that again: a file put in its place meanwhile stays.
+    fn remove_copy(&mut self, root: &Path, copy: &Path) -> io::Result<()> {
+        let foreign = || io::Error::other("not the copy this lease was made for");
+        #[cfg(windows)]
+        crate::mcp::session::check_staging_path(root)?;
+        let folder = fs::symlink_metadata(root)?;
+        if !folder.is_dir() || is_reparse_point(&folder) {
+            return Err(foreign());
+        }
+        let (input, _) = open_regular(copy)?;
+        let (marker, _) = open_regular(&self.marker)?;
+        let proof = self.proof(&input)?;
         let mut stored = Vec::new();
-        if identity(&marker)
-            .ok()
-            .zip(identity(&self.file).ok())
-            .is_none_or(|(actual, expected)| actual != expected)
-            || self.file.rewind().is_err()
-            || Read::by_ref(&mut self.file)
-                .take(512)
-                .read_to_end(&mut stored)
-                .is_err()
-            || stored != proof.as_bytes()
-        {
-            return;
+        self.file.rewind()?;
+        Read::by_ref(&mut self.file)
+            .take(512)
+            .read_to_end(&mut stored)?;
+        if identity(&marker)? != identity(&self.file)? || stored != proof.as_bytes() {
+            return Err(foreign());
         }
-        if fs::remove_file(copy).is_ok() {
-            drop(input);
-            let _ = fs::remove_file(self.marker);
-            // Never recurse: another staged file or unrelated data stays.
-            let _ = fs::remove_dir(root);
+        fs::remove_file(copy)
+    }
+}
+
+/// Run `step`, again until `until` while another program has the file open.
+fn retry_in_use(until: Instant, mut step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match step() {
+            Err(error) if in_use(&error) && Instant::now() < until => {
+                std::thread::sleep(REMOVE_PAUSE);
+            }
+            done => return done,
         }
     }
+}
+
+/// Whether a file could not be opened or removed because it is open
+/// elsewhere. Only Windows refuses that.
+#[cfg(windows)]
+fn in_use(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_SHARING_VIOLATION,
+    };
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION)
+    )
+}
+
+#[cfg(not(windows))]
+fn in_use(_error: &io::Error) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -530,6 +564,61 @@ mod tests {
         drop(active);
         assert!(!active_copy.exists());
         assert!(source.exists());
+    }
+
+    /// Open `path` as another program does that shares only `share` with
+    /// others: never the right to remove the file.
+    #[cfg(windows)]
+    fn hold(path: &Path, share: u32) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .open(path)
+            .unwrap()
+    }
+    #[cfg(windows)]
+    const SHARE_NOTHING: u32 = 0;
+    #[cfg(windows)]
+    const SHARE_READ_WRITE: u32 = 3;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_in_use_for_a_moment_is_removed_all_the_same() {
+        let scratch = tempfile::tempdir().unwrap();
+        let parent = scratch.path().join("imports");
+        crate::paths::ensure_private_dir(&parent).unwrap();
+        let source = scratch.path().join("fixture.bin");
+        fs::write(&source, b"fixture").unwrap();
+        for share in [SHARE_READ_WRITE, SHARE_NOTHING] {
+            let stage = StagedImport::copy_into(&source, &parent, || true).unwrap();
+            let held = hold(&stage.root().join(stage.name()), share);
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(REMOVE_PAUSE * 2);
+                drop(held);
+            });
+            drop(stage);
+            release.join().unwrap();
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 0, "share {share}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_stays_in_use_is_left_for_the_next_start() {
+        let scratch = tempfile::tempdir().unwrap();
+        let parent = scratch.path().join("imports");
+        crate::paths::ensure_private_dir(&parent).unwrap();
+        let source = scratch.path().join("fixture.bin");
+        fs::write(&source, b"fixture").unwrap();
+        let stage = StagedImport::copy_into(&source, &parent, || true).unwrap();
+        let copy = stage.root().join(stage.name());
+        let held = hold(&copy, SHARE_READ_WRITE);
+        drop(stage);
+        assert_eq!(fs::read(&copy).unwrap(), b"fixture");
+        drop(held);
+        reclaim_inactive(&parent);
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
     }
 
     #[test]

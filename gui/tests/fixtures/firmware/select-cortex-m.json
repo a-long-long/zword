@@ -1,0 +1,57 @@
+{
+ "binary_id": "488927ed082dc7fdaa481f3ce26311fcfbbbce84afd411e09d90dfe3f4a31d69",
+ "cortex_m": {
+  "base": 134217728,
+  "base_state": "user_supplied",
+  "entry": "0x8000100",
+  "entry_mode": "thumb",
+  "initial_sp": 536887296,
+  "reset_vector": 134217985
+ },
+ "input_binary_id": "b0a33593786c365905472378e3cf2b943f9efd4dc2c300e0c48703861b64cac0",
+ "input_size": 512,
+ "kind": "raw_firmware_view",
+ "next_steps": [
+  "Use this binary_id with find/decompile/xrefs/callers/sweep like any other image.",
+  "The load base and code/data layout are labelled in the view; rerun with --base to override."
+ ],
+ "origin": {
+  "container": "raw",
+  "transform": "none"
+ },
+ "payload_kind": "cortex_m",
+ "payload_size": 512,
+ "status": "complete",
+ "view": {
+  "architecture": "arm",
+  "base": 134217728,
+  "base_confidence": "user",
+  "base_state": "user_supplied",
+  "entry": "0x8000100",
+  "entry_mode": "thumb",
+  "label": "Cortex-M flash",
+  "layout_state": "flat_flash",
+  "parent_binary_id": "b0a33593786c365905472378e3cf2b943f9efd4dc2c300e0c48703861b64cac0",
+  "segments": [
+   {
+    "address": "0x8000000",
+    "executable": false,
+    "file_offset": 0,
+    "file_size": 8,
+    "memory_size": 8,
+    "name": "initial_vectors",
+    "writable": false
+   },
+   {
+    "address": "0x8000008",
+    "executable": true,
+    "file_offset": 8,
+    "file_size": 504,
+    "memory_size": 504,
+    "name": "flash",
+    "writable": false
+   }
+  ],
+  "version": 1
+ }
+}

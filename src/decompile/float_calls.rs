@@ -125,14 +125,21 @@ pub(crate) fn alignment_push(
     {
         return None;
     }
+    (push_of(function, id, pushes)? == root).then(|| root.clone())
+}
+
+/// The register that the instruction of `id` pushes, when it is one of `pushes`.
+pub(crate) fn push_of(
+    function: &Function,
+    id: ValueId,
+    pushes: &[(InsnIx, &'static str)],
+) -> Option<&'static str> {
     let instruction = *function
         .origins
         .members(function.value(id).origin)
         .first()?;
-    pushes
-        .iter()
-        .any(|&(at, register)| at == instruction && register == root)
-        .then(|| root.clone())
+    let push = pushes.iter().find(|&&(at, _)| at == instruction)?;
+    Some(push.1)
 }
 
 /// The floats-and-saves layer: a return that observes, in the integer

@@ -55,14 +55,14 @@ optionally `query` to find the index. If the row says `"index":3`, pass
 | `images` | paged inventory, `--query` filters install names |
 | `image` | segments (and which file backs each), sections, dependencies, name sources |
 | `symbols` | names by substring or `--exact`, each with its source; with `--address`, the function containing it |
-| `exports` | the export trie including re-exports (ordinal, library, imported name) and stub-and-resolver entries |
+| `exports` | the export trie including re-exports (ordinal, library, imported name) and stub-and-resolver entries; `--query` finds a part of a name in either case, with `--exact` a whole name |
 | `resolve` | the slide-decoded pointer at an address and where a branch to it leads through stubs and islands |
 | `pointers` | decoded pointers with raw value, target, encoding (rebase, plain with high8, auth with key, diversity, address diversity) and provenance |
 | `callers` | callers of a function in its image and, with `--cross-image`, in every image that links its install name or a library re-exporting it (transitively, as libSystem re-exports libsystem_kernel); paged by `next_cursor` |
 | `callees` | calls of a function resolved to `image!symbol` |
 | `strings` | C strings containing `--query` and the functions forming their address |
 | `stubs` | every stub of an image and its target |
-| `objc` | ObjC optimization header, selector references (and whether they hit the shared selector table), classes |
+| `objc` | ObjC optimization header, selector references (and whether they hit the shared selector table), classes; `--offset` and `--limit` page both lists, with a total for each |
 | `select` | pins the image as a cache-aware view over the cache files in place (`--copy` stores them, `--sparse` stores verified ranges) and returns its `binary_id` and address mapping |
 
 The one-call commands (`decompile`, `xrefs`, `callers`, `callees`,
@@ -91,7 +91,8 @@ are durable and resumable like every other native sweep.
   direct cross-image branches print `image!symbol` names.
 - ObjC metadata of a cache image is parsed by the shared ObjC parser over
   slide-decoded pointers; relative method lists with direct selectors name
-  their selectors from the cache's relative method selector base. Method
+  their selectors from the cache's relative method selector base, and their
+  type encodings too where the list has the flag 0x20000000. Method
   lists of lists (`relative_list_list_t`, bit 0 of `baseMethods`: u32
   entry size 8, u32 count, entries whose low 16 bits are an image index and
   whose signed high 48 bits are the list offset) are followed; only

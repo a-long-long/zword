@@ -3143,13 +3143,15 @@ struct AppleFirmwareRequest {
     #[serde(default)]
     against_binary_id: Option<String>,
     /// Load base (0x...) overriding inference for raw images; 0x2000000 for
-    /// a GBA multiboot program.
+    /// a GBA multiboot program; the vector table of an Intel HEX, S-record or
+    /// UF2 file, which states its addresses.
     #[serde(default)]
     base: Option<String>,
     /// aarch64 or arm, or cortex-m with a flash base for raw inspect/select;
     /// m68k or m68020 with base for a raw 68000-family image (a Sega Mega
     /// Drive ROM is recognized without arch or base); gba for a Game Boy
-    /// Advance ROM whose header is not recognized.
+    /// Advance ROM whose header is not recognized; com for a DOS .COM
+    /// program.
     #[serde(default)]
     arch: Option<String>,
     /// m68k/m68020/gba: addresses of code (0x...), each a function entry.
@@ -3160,6 +3162,11 @@ struct AppleFirmwareRequest {
     /// ROM_ADDRESS:RAM_ADDRESS:SIZE.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     map: Vec<String>,
+    /// select, arm/aarch64 raw images: address ranges that hold code, each
+    /// 0xSTART:0xEND, the end not included. Everything outside them is data.
+    /// Without it the code ranges are inferred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    code: Vec<String>,
     /// m68k/m68020: the image starts with the exception vector table.
     #[serde(default)]
     vectors: bool,
@@ -3176,7 +3183,7 @@ struct AppleFirmwareRequest {
     /// hex (whitespace ignored, at most 1 KiB). Give iv_key or this.
     #[serde(default, skip_serializing)]
     iv_key_file: Option<String>,
-    /// select: SEP child index from sep_apps.
+    /// select: SEP child index from sep_apps, or the image of a UF2 file.
     #[serde(default)]
     child: Option<usize>,
     /// iboot_symbols: commands, env, tasks, functions, or source_paths.
@@ -6707,6 +6714,14 @@ impl Zword {
                         _ => "partial",
                     }
                 }
+                // The segments of a plain DOS program are inferred: partial.
+                artifact::ArtifactKind::Mz => {
+                    if info.image.is_some() {
+                        "partial"
+                    } else {
+                        "unsupported"
+                    }
+                }
                 artifact::ArtifactKind::Pe => match info.clr.as_ref().map(|clr| clr.status) {
                     Some(status) => status,
                     None if pe_header
@@ -9370,7 +9385,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Apple boot-chain/SEP firmware in one call. operation: inspect (iBoot/SecureROM/SEP/DeviceTree/trust cache: version, inferred base with evidence, layout, children, KBAG encryption state), components (IPSW identities -> iBoot/SEP/kernelcache paths, optional digest checks), sep_apps, iboot_symbols, devicetree, trustcache, im4m, decrypt (user IV+key only), select (returns a binary_id for find/decompile/xrefs/callers/sweep). inspect and select also take raw Cortex-M flash, 68000 and Game Boy Advance images. Observed vs inferred is labelled."
+        description = "Apple boot-chain/SEP firmware in one call. operation: inspect (iBoot/SecureROM/SEP/DeviceTree/trust cache: version, inferred base with evidence, layout, children, KBAG encryption state), components (IPSW identities -> iBoot/SEP/kernelcache paths, optional digest checks), sep_apps, iboot_symbols, devicetree, trustcache, im4m, decrypt (user IV+key only), select (returns a binary_id for find/decompile/xrefs/callers/sweep). inspect and select also take raw Cortex-M flash, 68000 and Game Boy Advance images, and Intel HEX, S-record and UF2 files. Observed vs inferred is labelled."
     )]
     async fn apple_firmware(
         &self,
@@ -10191,6 +10206,7 @@ impl Zword {
                     kind,
                     artifact::ArtifactKind::Elf
                         | artifact::ArtifactKind::Pe
+                        | artifact::ArtifactKind::Mz
                         | artifact::ArtifactKind::PsxExe
                         | artifact::ArtifactKind::Gba
                         | artifact::ArtifactKind::Xbe
@@ -11243,7 +11259,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer find_string (no sweep or index needed). Answer which functions reference a string in one call. Selects strings with the same filters as search_strings, then lists the instructions that encode each string's first address, with source address, function_address, function_name when known, and the graph_artifact_id to read. Prerequisites: build_string_index, and a sweep indexed by build_reference_index with include_data: true. When that reference index is missing the result has status index_not_built and reference_index.state not_built or no_data_references with the calls to run. It is never an empty list in that case. references_state per string is found, none (a complete index has no such instruction), partial (none in an index that is not complete; references_note says what it leaves out), unmapped, index_not_built, or unsupported. Images of other architectures than x86-64, AArch64 and RISC-V return status unsupported, because the reference index records data references for these only. limit times max_references must not exceed 1024. Pointer arithmetic and functions the sweep has not published are not covered."
+        description = "Prefer find_string (no sweep or index needed). Answer which functions reference a string in one call. Selects strings with the same filters as search_strings, then lists the instructions that encode each string's first address, with source address, function_address, function_name when known, and the graph_artifact_id to read. Prerequisites: build_string_index, and a sweep indexed by build_reference_index with include_data: true. When that reference index is missing the result has status index_not_built and reference_index.state not_built or no_data_references with the calls to run. It is never an empty list in that case. references_state per string is found, none (a complete index has no such instruction), partial (none in an index that is not complete; references_note says what it leaves out), unmapped, index_not_built, or unsupported. Images of other architectures than x86-64, AArch64, RISC-V and 32-bit ARM return status unsupported, because the reference index records data references for these only. limit times max_references must not exceed 1024. Pointer arithmetic and functions the sweep has not published are not covered."
     )]
     async fn find_string_references(
         &self,
@@ -11477,7 +11493,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer decompile with address and assume_entry true. Analyze a known function start and return graph.artifact_id, decompilation.artifact_id, status, coverage and the first pseudocode page. Can save analysis and reuse it later. For an existing decompilation pin or next_offset, use read_decompilation. Pseudocode and boundaries are inferred. For an interior address, use function_at, or find_functions with containing on an existing sweep. Supports imported native ELF, PE or Mach-O images, Xbox XBE, PS-X EXE, little-endian MIPS-I ELF32 O32 and PS2 R5900 ELF32 EABI64. A universal Mach-O requires select_macho_slice. For ARMv7 Mach-O use the verified Thumb start there. Other unsupported artifacts return status unsupported."
+        description = "Prefer decompile with address and assume_entry true. Analyze a known function start and return graph.artifact_id, decompilation.artifact_id, status, coverage and the first pseudocode page. Can save analysis and reuse it later. For an existing decompilation pin or next_offset, use read_decompilation. Pseudocode and boundaries are inferred. For an interior address, use function_at, or find_functions with containing on an existing sweep. Supports imported native ELF, PE or Mach-O images, Xbox XBE, PS-X EXE, little-endian MIPS-I ELF32 O32 and PS2 R5900 ELF32 EABI64. A universal Mach-O is analyzed through its default slice, named in image_selection; for another, pass the view ID of select_macho_slice. For ARMv7 Mach-O use the verified Thumb start there. Other unsupported artifacts return status unsupported."
     )]
     async fn decompile_at(
         &self,
@@ -11507,12 +11523,21 @@ impl Zword {
             Some((id.clone(), address)),
             Some(id.clone()),
             move |state, path| {
-                let path = path.context("missing verified snapshot")?;
+                let mut id = id;
+                let mut path = path.context("missing verified snapshot")?;
+                let mut selection = None;
+                if let Some((slice, selected)) = default_slice(state, &path, &id)? {
+                    (id, path) = (slice.binary_id, slice.path);
+                    selection = Some(selected);
+                }
                 let result = lookup::decompile_at(&state.store, &id, address, limit, || {
                     lookup::open_image(&path, |path| state.image_source(path))
                 })?;
                 let mut result = serde_json::to_value(result)?;
                 encode_navigation_addresses(&mut result);
+                if let Some(selection) = selection {
+                    result["image_selection"] = selection;
+                }
                 Ok(result)
             },
         )
@@ -12138,7 +12163,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Search strings and the functions whose instructions reference them, from path or binary_id. Matches substrings by default, including deep in long Go string runs. An empty first page of an exact query can include separate substring_candidates with their own coverage and evidence. Rows include references_total; page with next_offset. A brief function row can keep a single direct site in sites for anchoring a decompile instruction window. detail full adds offsets, sections, lengths and the fuller site list. String bytes are observed; references are inferred. For an exact unique string held by a switch on a selector value, the reply may include selector (the observed case value) and selector_stores (observed stores of that value in code the holder's callers reach; the link is inferred). In detail full, references_state is found, none (a complete index holds no encoded use), partial (none in an index that is not complete) or unmapped; pointer tables and computed addresses may still reach the string. ARM32 data references are not modeled. No sweep required. A string no instruction references may list data_references: aligned pointer-sized data words whose loaded value (relocations applied) is its address, each with record_fields, the words around it with code pointers named as functions and string pointers as text. Values are observed; that they are pointers and the record bounds are inferred. When the string index is partial, string_index.completeness (detail full) and partial_reasons.string_index say which runs it left out, and an empty answer is not evidence of absence."
+        description = "Search strings and the functions whose instructions reference them, from path or binary_id. Matches substrings by default, including deep in long Go string runs. An empty first page of an exact query can include separate substring_candidates with their own coverage and evidence. Rows include references_total; page with next_offset. A brief function row can keep a single direct site in sites for anchoring a decompile instruction window. detail full adds offsets, sections, lengths and the fuller site list. String bytes are observed; references are inferred. For an exact unique string held by a switch on a selector value, the reply may include selector (the observed case value) and selector_stores (observed stores of that value in code the holder's callers reach; the link is inferred). In detail full, references_state is found, none (a complete index holds no encoded use), partial (none in an index that is not complete) or unmapped; pointer tables and computed addresses may still reach the string. On ARM32 only addresses that a straight run of code builds are modeled. No sweep required. A string no instruction references may list data_references: aligned pointer-sized data words whose loaded value (relocations applied) is its address, each with record_fields, the words around it with code pointers named as functions and string pointers as text. Values are observed; that they are pointers and the record bounds are inferred. When the string index is partial, string_index.completeness (detail full) and partial_reasons.string_index say which runs it left out, and an empty answer is not evidence of absence."
     )]
     async fn find_string(
         &self,
@@ -14391,17 +14416,23 @@ const IMPORT_NEXT_NATIVE: &str = "Query by binary_id: find_string for a text clu
 const IMPORT_NEXT_INSPECT: &str =
     "inspect_artifact reports members, slices, segments or why the image is unavailable.";
 
+/// The next step for an Intel HEX, S-record or UF2 file.
+const IMPORT_NEXT_FIRMWARE_FILE: &str = "Pass the file's path to the one-call tools, or this binary_id to apple_firmware with operation select, and use the view's binary_id it returns.";
+
 /// Header facts for the import reply, so that a single executable needs no
 /// inspect_artifact call before analysis: the artifact kind and, for a native
 /// image, the architecture, entry and segment extent its headers state.
 /// Only headers are read. No index is built and no code is decoded. A file
 /// whose kind cannot be read gets no summary: the import itself succeeded.
 fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
-    use artifact::ArtifactKind::{Elf, Gba, MachO, Pe, PsxExe};
+    use artifact::ArtifactKind::{Elf, Gba, IntelHex, MachO, Pe, PsxExe, SRecord, Uf2};
     let Ok(kind) = artifact::kind(path) else {
         return (None, IMPORT_NEXT_INSPECT);
     };
     let mut observed = json!({ "kind": kind });
+    if matches!(kind, IntelHex | SRecord | Uf2) {
+        return (Some(observed), IMPORT_NEXT_FIRMWARE_FILE);
+    }
     if !matches!(kind, Elf | Pe | MachO | PsxExe | Gba) {
         return (Some(observed), IMPORT_NEXT_INSPECT);
     }
@@ -15937,6 +15968,23 @@ fn shown_store_path(store: &Path) -> String {
     shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned()
 }
 
+/// The slice a universal Mach-O is analyzed through when the call names none,
+/// and the `image_selection` that says which it is and lists the others. None
+/// for any other file.
+fn default_slice(
+    state: &State,
+    verified: &Path,
+    binary_id: &str,
+) -> Result<Option<(store::Snapshot, Value)>> {
+    if !macho_slice_view::is_universal(verified).unwrap_or(false) {
+        return Ok(None);
+    }
+    let (slice, selected) =
+        macho_slice_view::select_for_analysis(&state.store, verified, binary_id, None)?;
+    state.remember_snapshot(&slice.binary_id, slice.path.clone());
+    Ok(Some((slice, serde_json::to_value(&selected)?)))
+}
+
 /// The binary a request names with the shared `{path | binary_id}` and
 /// optional `image` arguments: the import record of a path (imported on
 /// first use), the binary ID to analyze, and with `image` the member of the
@@ -15983,8 +16031,6 @@ fn resolve_input(
         (None, None) => bail!("provide exactly one of binary_id or path"),
     };
     let Some(image) = image else {
-        // A universal Mach-O with no slice named is analyzed through its
-        // default slice; image_selection says which and lists the others.
         // A binary that cannot be opened here is left to the tool, which
         // reports it in its own terms.
         let verified = match target.as_ref().and_then(|target| target.snapshot.clone()) {
@@ -15992,16 +16038,9 @@ fn resolve_input(
             None => handle.block_on(state.open_snapshot(&binary_id)).ok(),
         };
         if let Some(verified) = verified
-            && macho_slice_view::is_universal(&verified).unwrap_or(false)
+            && let Some((slice, selected)) = default_slice(state, &verified, &binary_id)?
         {
-            let (snapshot, selected) =
-                macho_slice_view::select_for_analysis(&state.store, &verified, &binary_id, None)?;
-            state.remember_snapshot(&snapshot.binary_id, snapshot.path.clone());
-            return Ok((
-                target,
-                snapshot.binary_id,
-                Some(serde_json::to_value(&selected)?),
-            ));
+            return Ok((target, slice.binary_id, Some(selected)));
         }
         return Ok((target, binary_id, None));
     };
@@ -20492,8 +20531,8 @@ mod tests {
         let object = import(&native_fixtures::elf64_relocatable())?;
         let service = test_service_with_store(root.clone());
 
-        // A universal Mach-O is an unsupported state with the next call,
-        // not a failed request.
+        // A universal Mach-O is analyzed through its default slice, and the
+        // answer says so.
         let universal = structured(
             service
                 .decompile_at(Parameters(DecompileAtRequest {
@@ -20503,13 +20542,13 @@ mod tests {
                 }))
                 .await,
         );
-        assert_eq!(universal["status"], "unsupported");
-        assert!(
-            universal["message"]
-                .as_str()
-                .context("message")?
-                .contains("select_macho_slice")
-        );
+        let selection = &universal["image_selection"];
+        assert_eq!(selection["selected_by"], "default", "{universal}");
+        assert_eq!(selection["architecture"], "x86_64", "{universal}");
+        assert_eq!(universal["binary_id"], selection["binary_id"]);
+        assert_ne!(universal["binary_id"], json!(fat));
+        let lines = universal["decompilation"]["lines"].as_array();
+        assert!(!lines.context("lines")?.is_empty(), "{universal}");
 
         // i386 graphs carry no data references, so the join says
         // unsupported instead of "none".
@@ -21663,6 +21702,20 @@ mod tests {
             .context("expected pinned page object")?
             .remove("line_token_layout");
         assert_eq!(structured(tool_page(false, wide).await), with_tokens);
+
+        // What the store says about an artifact of an unknown profile stays
+        // in the reply, however little of the text fits.
+        assert!(with_tokens.get("unknown_profile").is_none());
+        let mut foreign = read(0, page)?;
+        foreign.unknown_profile = Some(decomp_store::UnknownProfile {
+            semantic_profile: "1".to_owned(),
+            made_by: "9.9.9".to_owned(),
+            note: "",
+        });
+        let foreign = join_decompilation_pages(foreign, 1024, usize::MAX, read)?;
+        let reply = fit_pinned_text_page(serde_json::to_value(foreign)?, 0, 4096, None)?;
+        assert_eq!(reply["unknown_profile"]["made_by"], "9.9.9");
+        assert!(!reply["next_offset"].is_null());
         Ok(())
     }
 
@@ -24968,6 +25021,25 @@ mod tests {
         assert_eq!(selection["selected_by"], "default");
         assert_eq!(selection["architecture"], "x86_64");
         assert_eq!(found["binary_id"], selection["binary_id"], "{found}");
+
+        // decompile_at takes the same slice, and a view ID as it is.
+        let at = |id: &Value| DecompileAtRequest {
+            binary_id: id.as_str().unwrap().to_owned(),
+            address: found["matches"][0]["address"].as_str().unwrap().to_owned(),
+            limit: None,
+        };
+        let text = structured(service.decompile_at(Parameters(at(&json!(fat)))).await);
+        assert_eq!(&text["image_selection"], selection, "{text}");
+        assert_eq!(text["binary_id"], selection["binary_id"], "{text}");
+        let lines = text["decompilation"]["lines"].as_array().context("lines")?;
+        assert!(!lines.is_empty(), "{text}");
+        let view = structured(
+            service
+                .decompile_at(Parameters(at(&text["binary_id"])))
+                .await,
+        );
+        assert!(view.get("image_selection").is_none(), "{view}");
+        assert_eq!(view["decompilation"], text["decompilation"]);
         Ok(())
     }
 
@@ -25755,6 +25827,40 @@ mod tests {
         assert_eq!(reply["observed"], json!({ "kind": "unknown" }));
         assert_eq!(reply["next"], IMPORT_NEXT_INSPECT);
         assert!(size <= 512, "{size} bytes: {reply}");
+        Ok(())
+    }
+
+    /// The path of an Intel HEX file is enough for a one-call tool, and its
+    /// binary ID for apple_firmware; both give the same view.
+    #[tokio::test]
+    async fn an_intel_hex_file_opens_by_path_and_by_selection() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let file = fs::read(fixtures.join("firmware_records/cortex-m.hex"))?;
+        let scratch = native_fixtures::Scratch::new("mcp-intel-hex");
+        let service = cold_service(&scratch.0, &file, 1 << 20);
+        let import = ImportRequest {
+            path: "fixture.bin".to_owned(),
+        };
+        let imported = structured(service.import_artifact(Parameters(import)).await);
+        assert_eq!(imported["observed"]["kind"], "intel_hex", "{imported}");
+        assert_eq!(imported["next"], IMPORT_NEXT_FIRMWARE_FILE);
+        let id = imported["binary_id"].clone();
+        let request = json!({"binary_id": id});
+        let inspected = service
+            .inspect_artifact(Parameters(serde_json::from_value(request)?))
+            .await;
+        let inspected = structured(inspected);
+        let file = &inspected["observed"]["firmware_file"];
+        assert_eq!(file["processor"]["architecture"], "cortex-m", "{inspected}");
+        let request = json!({"operation": "select", "binary_id": id});
+        let selected = service
+            .apple_firmware(Parameters(serde_json::from_value(request)?))
+            .await;
+        let selected = structured(selected);
+        assert_eq!(selected["status"], "complete", "{selected}");
+        let target = service.state.import_target("fixture.bin")?;
+        assert_eq!(selected["binary_id"], target.binary_id);
+        assert_eq!(json!(target.firmware_file), id);
         Ok(())
     }
 

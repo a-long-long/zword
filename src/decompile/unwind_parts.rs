@@ -55,7 +55,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::FunctionGraph;
+use crate::analysis::{FunctionGraph, MACHO_LONG_TABLE_WARNING, MACHO_TYPED_TABLE_WARNING};
 use crate::image::{FrameRows, Image};
 use crate::unwind_fragments::{self, Layout, LsdaActions};
 
@@ -1064,6 +1064,7 @@ impl UnwindIndex {
     pub(crate) fn later(&self, image: &Image, entry: u64) -> Option<UnwindEntry> {
         match self {
             Self::Elf(_) | Self::Pe(_) => None,
+            Self::Macho(rows) => macho_table(rows, image, entry, true),
             _ => self.table(image, entry),
         }
     }
@@ -1075,7 +1076,7 @@ impl UnwindIndex {
             Self::Elf(_) | Self::Pe(_) => None,
             Self::ElfTables(rows) | Self::ElfLater(rows) => frame_table(rows, image, entry),
             Self::ArmExidx(rows) => arm_table(rows, image, entry),
-            Self::Macho(rows) => macho_table(rows, image, entry),
+            Self::Macho(rows) => macho_table(rows, image, entry, false),
             Self::Unread(reason) => Some(unread_entry(entry, entry, None, reason)),
         }
     }
@@ -1201,12 +1202,47 @@ fn frame_table(frames: &FrameRows, image: &Image, entry: u64) -> Option<UnwindEn
     table_entry(image, entry..end, fde, None, lsda, *layout)
 }
 
+/// Why the exception table `listed` of a compact-unwind index is not known to
+/// be that of the function its `row` leaves to a frame description: libunwind
+/// takes the table from there alone.
+fn macho_tables_differ(
+    frames: Option<&FrameRows>,
+    image: &Image,
+    row: &crate::macho_unwind::Row,
+    listed: u64,
+) -> Option<&'static str> {
+    let described = frames
+        .and_then(|frames| {
+            let at = frames.rows.binary_search_by_key(&row.start, |row| row.0);
+            Some((frames, frames.rows[at.ok()?].1))
+        })
+        .map(|(frames, fde)| {
+            unwind_fragments::describe_table(row.start, fde, frames.layout, |at, limit| {
+                read(image, at, limit)
+            })
+        });
+    match described {
+        // The row's own flag is a statement of the index.
+        None | Some(None) if row.flagged => None,
+        None => Some(crate::macho_unwind::NO_FRAME_DESCRIPTION),
+        Some(None) => Some(FDE_UNREAD),
+        Some(Some(description)) => match description.lsda {
+            Some(Ok(table)) if table == listed => None,
+            Some(Ok(_)) => Some(crate::macho_unwind::FRAME_NAMES_ANOTHER),
+            Some(Err(reason)) => Some(reason),
+            None => Some(crate::macho_unwind::FRAME_NAMES_NONE),
+        },
+    }
+}
+
 /// What the compact-unwind index of an x86-64 Mach-O image, or the frame
 /// description it leaves the function to, says about the function at `entry`.
+/// With `compared`, a table that both name has to be the same one.
 fn macho_table(
     rows: &crate::image::MachoExceptionRows,
     image: &Image,
     entry: u64,
+    compared: bool,
 ) -> Option<UnwindEntry> {
     let mut index_unread = None;
     let row = match &rows.compact {
@@ -1228,6 +1264,13 @@ fn macho_table(
                 .unlisted
                 .then(|| unread_entry(entry, row.end, None, reason));
         };
+        let frames = rows.frames.as_ref().ok().and_then(Option::as_ref);
+        if compared
+            && row.in_frames
+            && let Some(reason) = macho_tables_differ(frames, image, &row, lsda)
+        {
+            return Some(unread_entry(entry, row.end, Some(descriptor), reason));
+        }
         return table_entry(
             image,
             entry..row.end,
@@ -1860,6 +1903,12 @@ pub(super) fn report(
     callees: &dyn CalleeSource,
 ) -> Option<Report> {
     let (format, architecture) = (graph.format.as_str(), graph.architecture.as_str());
+    if (format, architecture) == ("macho", "aarch64") {
+        return profile
+            .has_outputs_027()
+            .then(|| unread_arm64_table(graph))
+            .flatten();
+    }
     let later = profile.has_outputs_025_later();
     let read = architecture == "x86_64" && matches!(format, "elf" | "pe")
         || later && has_tables_only(format, architecture);
@@ -1868,7 +1917,9 @@ pub(super) fn report(
     }
     let mut report = Report::default();
     let owners = profile.has_unwind_owners();
-    let entry = if owners {
+    let entry = if format == "macho" && profile.has_outputs_027() {
+        callees.unwind_entry_later(graph.entry)
+    } else if owners {
         callees.unwind_entry_with(graph.entry, profile.has_x64_call_evidence(), true)
     } else {
         callees.unwind_entry_for(graph.entry, profile.has_x64_call_evidence())
@@ -1892,6 +1943,26 @@ pub(super) fn report(
         ));
     }
     (!report.lines.is_empty() || report.pads.is_some()).then_some(report)
+}
+
+/// The line for a Mach-O arm64 function whose exception table the graph
+/// analysis did not follow. The graph's warning is the reason the function
+/// is partial; the line tells a reader of the text alone what is missing.
+fn unread_arm64_table(graph: &FunctionGraph) -> Option<Report> {
+    let warned = |text: &str| graph.warnings.iter().any(|warning| warning == text);
+    let reason = if warned(MACHO_TYPED_TABLE_WARNING) {
+        "it names types of exceptions to catch, and its personality routine is not one that is known from a system library"
+    } else if warned(MACHO_LONG_TABLE_WARNING) {
+        "it has more call sites than are followed"
+    } else {
+        return None;
+    };
+    Some(Report {
+        lines: vec![format!(
+            "{TABLE_NOTE}{reason}; the code that runs when an exception is thrown is not shown"
+        )],
+        ..Report::default()
+    })
 }
 
 /// What the unwind tables say of the function's start, into `report`.

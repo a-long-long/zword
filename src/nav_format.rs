@@ -27,7 +27,7 @@ pub struct Source {
     pub base: u64,
     pub size: u64,
     /// The layout of an image whose bytes do not state one.
-    layout: Option<Vec<Region>>,
+    layout: Option<Mapped>,
 }
 
 enum Backing {
@@ -207,19 +207,15 @@ pub(crate) fn open_source(source: ImageSource) -> Result<Opened> {
              the view for byte access."
                 .to_owned(),
         ),
-        // Its offsets are those of the ROM itself.
-        ImageSource::RawFirmware { parent, view } if view.is_gba() => {
+        // Its offsets are those of the ROM or the program itself.
+        ImageSource::RawFirmware { parent, view } if view.is_gba() || view.is_dos_com() => {
             let mut file = Source::new(File::open(&parent)?, 0, view.parent_size(&parent)?)?;
-            file.layout = Some(gba_regions(view.segments.iter().map(|segment| {
-                (
-                    segment.name.clone(),
-                    segment.address,
-                    segment.file_offset,
-                    segment.file_size,
-                    segment.writable,
-                    segment.executable,
-                )
-            })));
+            let format = if view.is_dos_com() {
+                crate::mz::FORMAT
+            } else {
+                crate::gba::FORMAT
+            };
+            file.layout = Some(Mapped::of(&view, format));
             Opened::Image(file, ViewOrigin::Binary)
         }
         ImageSource::RawFirmware { .. } => Opened::Unsupported(
@@ -228,6 +224,20 @@ pub(crate) fn open_source(source: ImageSource) -> Result<Opened> {
                 .to_owned(),
         ),
     })
+}
+
+/// As [`open_source`], but a raw firmware view is laid out by its segments. Its
+/// offsets are those of the file it maps.
+pub(crate) fn open_mapped(source: ImageSource) -> Result<Opened> {
+    let ImageSource::RawFirmware { parent, view } = &source else {
+        return open_source(source);
+    };
+    if view.is_gba() || view.is_dos_com() {
+        return open_source(source);
+    }
+    let mut file = Source::new(File::open(parent)?, 0, view.parent_size(parent)?)?;
+    file.layout = Some(Mapped::of(view, "raw_firmware"));
+    Ok(Opened::Image(file, ViewOrigin::Binary))
 }
 
 fn open_native(path: &PathBuf) -> Result<Opened> {
@@ -388,8 +398,39 @@ pub(crate) enum Details {
     Pe,
     Mach(Mach),
     /// A Game Boy Advance ROM, whose layout is the console's memory map or
-    /// that of a view: no sections, symbols or imports.
+    /// that of a view, or another raw firmware view: no sections, symbols or
+    /// imports.
     Gba,
+    /// A plain DOS program with the segments zword inferred, or a declared
+    /// .COM program: no sections, symbols or imports.
+    Dos,
+}
+
+/// The layout a view gives a file without headers.
+#[derive(Clone)]
+struct Mapped {
+    format: &'static str,
+    architecture: String,
+    regions: Vec<Region>,
+}
+
+impl Mapped {
+    fn of(view: &crate::raw_firmware::RawFirmwareView, format: &'static str) -> Self {
+        Self {
+            format,
+            architecture: view.architecture.clone(),
+            regions: gba_regions(view.segments.iter().map(|segment| {
+                (
+                    segment.name.clone(),
+                    segment.address,
+                    segment.file_offset,
+                    segment.file_size,
+                    segment.writable,
+                    segment.executable,
+                )
+            })),
+        }
+    }
 }
 
 pub(crate) struct Layout {
@@ -422,10 +463,11 @@ fn gba_regions(segments: impl Iterator<Item = (String, u64, u64, u64, bool, bool
         .collect()
 }
 
-/// The layout of a Game Boy Advance ROM, or `None` for anything else.
+/// The layout of a view or of a Game Boy Advance ROM, or `None` for anything
+/// else.
 fn gba_layout(source: &mut Source) -> Result<Option<Layout>> {
-    let segments = match source.layout.take() {
-        Some(regions) => regions,
+    let mapped = match source.layout.take() {
+        Some(mapped) => mapped,
         None => {
             let size = source.size.min(crate::gba::HEADER_SIZE as u64) as usize;
             let header = source.read(0, size)?;
@@ -434,7 +476,7 @@ fn gba_layout(source: &mut Source) -> Result<Option<Layout>> {
             {
                 return Ok(None);
             }
-            gba_regions(crate::gba::rom_parts(source.size).into_iter().map(
+            let regions = gba_regions(crate::gba::rom_parts(source.size).into_iter().map(
                 |(name, offset, size, executable)| {
                     (
                         name.to_owned(),
@@ -445,22 +487,84 @@ fn gba_layout(source: &mut Source) -> Result<Option<Layout>> {
                         executable,
                     )
                 },
-            ))
+            ));
+            Mapped {
+                format: crate::gba::FORMAT,
+                architecture: crate::gba::ARCHITECTURE.to_owned(),
+                regions,
+            }
         }
     };
-    source.layout = Some(segments.clone());
+    source.layout = Some(mapped.clone());
+    if mapped.format == crate::mz::FORMAT {
+        return Ok(Some(dos_layout(mapped.regions, Vec::new())));
+    }
     Ok(Some(Layout {
-        format: crate::gba::FORMAT,
-        architecture: crate::gba::ARCHITECTURE.to_owned(),
+        format: mapped.format,
+        architecture: mapped.architecture,
         sections: Vec::new(),
-        segments,
+        segments: mapped.regions,
         warnings: Vec::new(),
         details: Details::Gba,
     }))
 }
 
+fn dos_layout(segments: Vec<Region>, warnings: Vec<String>) -> Layout {
+    Layout {
+        format: crate::mz::FORMAT,
+        architecture: crate::ne::ARCHITECTURE.to_owned(),
+        sections: Vec::new(),
+        segments,
+        warnings,
+        details: Details::Dos,
+    }
+}
+
+/// The layout of a plain DOS program, or `None` when the MZ file is
+/// something else. One that zword does not load, such as a packed one, has
+/// no segments, and the warning says why.
+fn parse_mz(source: &mut Source) -> Result<Option<Layout>> {
+    if source.base != 0 {
+        return Ok(None);
+    }
+    let read = |mut file: &mut dyn ReadSeek| -> Result<_> {
+        let Some(header) = crate::mz::probe(&mut file)? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::mz::Program::read(&mut file, header)))
+    };
+    let program = match &mut source.backing {
+        Backing::File(file) => read(file)?,
+        Backing::Memory(bytes) => read(bytes)?,
+    };
+    Ok(program.map(|program| match program {
+        Ok(program) => dos_layout(
+            gba_regions(
+                crate::image::mz_image_info(&program)
+                    .segments
+                    .into_iter()
+                    .map(|segment| {
+                        (
+                            segment.name.unwrap_or_default(),
+                            segment.address,
+                            segment.file_offset,
+                            segment.file_size,
+                            segment.writable,
+                            segment.executable,
+                        )
+                    }),
+            ),
+            Vec::new(),
+        ),
+        Err(error) => dos_layout(Vec::new(), vec![format!("{error:#}")]),
+    }))
+}
+
+trait ReadSeek: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+
 /// Parse the header tables of an ELF, PE, or thin Mach-O image, or take the
-/// layout of a Game Boy Advance ROM. `Ok(None)` means the bytes are not one
+/// layout of a Game Boy Advance ROM or a DOS program. `Ok(None)` means the bytes are not one
 /// of those formats.
 pub(crate) fn parse(source: &mut Source) -> Result<Option<Layout>> {
     if source.size < 4 {
@@ -476,7 +580,10 @@ pub(crate) fn parse(source: &mut Source) -> Result<Option<Layout>> {
     }
     match magic.as_slice() {
         b"\x7fELF" => parse_elf(source).map(Some),
-        [b'M', b'Z', ..] => parse_pe(source),
+        [b'M', b'Z', ..] => match parse_pe(source)? {
+            Some(layout) => Ok(Some(layout)),
+            None => parse_mz(source),
+        },
         [0xfe, 0xed, 0xfa, 0xce] | [0xfe, 0xed, 0xfa, 0xcf] => {
             parse_macho(source, Endian { little: false }).map(Some)
         }

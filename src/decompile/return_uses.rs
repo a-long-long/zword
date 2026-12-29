@@ -90,6 +90,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::image::Image;
 use crate::image::input::CaptureReader;
+use crate::late_table::LateTable;
 
 use super::calls::{Callee, CalleeSource};
 use super::hir::{Function, RetLoc, Terminator};
@@ -588,6 +589,8 @@ pub struct CallerIndex {
     /// registers (`float_results`), with the same bound; none where its code
     /// was not followed.
     left: Mutex<HashMap<u64, float_results::Beside>>,
+    /// What long walks of callees said of RAX.
+    bodies: KnownBodies,
     /// The Cortex-M exception handlers of a linked ARM32 ELF whose core
     /// runs Thumb only, when the image is one (`Arm32Handlers`).
     arm32: Option<Arm32Handlers>,
@@ -2055,7 +2058,7 @@ impl CallerIndex {
         for (_, next) in sites.iter() {
             let call = next - 5;
             let mut factory = InstructionInfoFactory::new();
-            let mut callees = HashMap::new();
+            let mut callees = Followed::default();
             let mut returns = Vec::new();
             let outcome =
                 self.walk_handing_on(next, floats, &mut factory, &mut callees, &mut returns)?;
@@ -2860,7 +2863,7 @@ impl CallerIndex {
     /// calls XMM0 and XMM1 reach and follows no callee for them.
     fn after_call_with(&self, next: u64, floats: bool) -> Option<Outcome> {
         let mut factory = InstructionInfoFactory::new();
-        let mut callees = HashMap::new();
+        let mut callees = Followed::default();
         self.walk(
             next,
             LIVE_ALL,
@@ -2880,7 +2883,7 @@ impl CallerIndex {
         next: u64,
         floats: bool,
         factory: &mut InstructionInfoFactory,
-        callees: &mut HashMap<u64, Option<Kept>>,
+        callees: &mut Followed,
         returns: &mut Vec<u64>,
     ) -> Option<Outcome> {
         self.walk(
@@ -2918,7 +2921,7 @@ impl CallerIndex {
         floats: bool,
         depth: usize,
         factory: &mut InstructionInfoFactory,
-        callees: &mut HashMap<u64, Option<Kept>>,
+        callees: &mut Followed,
         mut handing_on: Option<&mut Vec<u64>>,
     ) -> Option<Outcome> {
         let mut outcome = Outcome::default();
@@ -2931,6 +2934,9 @@ impl CallerIndex {
                     break;
                 }
                 steps += 1;
+                if steps == LONG_WALK {
+                    self.bodies.count_long(self.calls.all().len());
+                }
                 if steps > MAX_STEPS {
                     // A callee too long to follow may keep RAX.
                     return match mode {
@@ -2989,30 +2995,7 @@ impl CallerIndex {
                                 .filter(|target| self.code.contains(*target))
                             {
                                 Some(target) if depth < MAX_CALL_DEPTH => {
-                                    let known = callees.get(&target).copied();
-                                    let found = match known {
-                                        Some(found) => found,
-                                        None => {
-                                            let found = self
-                                                .walk(
-                                                    target,
-                                                    RAX,
-                                                    Mode::Callee,
-                                                    false,
-                                                    depth + 1,
-                                                    factory,
-                                                    callees,
-                                                    None,
-                                                )
-                                                .map(|inner| Kept {
-                                                    keeps: inner.keeps,
-                                                    named_only: inner.named_only,
-                                                });
-                                            callees.insert(target, found);
-                                            found
-                                        }
-                                    };
-                                    let found = found?;
+                                    let found = self.kept(target, depth, factory, callees)?;
                                     outcome.named_only |= found.named_only;
                                     found.keeps
                                 }
@@ -3066,6 +3049,197 @@ impl CallerIndex {
             }
         }
         Some(outcome)
+    }
+
+    /// What the body at `target`, called `depth` calls below the caller the
+    /// walk began in, does with RAX: `None` where it reads it. One walk from a
+    /// caller asks each body once, and `callees` has the answers.
+    ///
+    /// The code a body calls is followed as well, but not from the last depth
+    /// on ([`MAX_CALL_DEPTH`]). So a body can say less there, and which of its
+    /// two answers a walk goes by depends on where the walk came to it first.
+    /// The answer at the last depth follows from the image alone and is kept
+    /// for all walks ([`KnownBodies`]). The other one is only where it is the
+    /// same: then the order does not matter.
+    fn kept(
+        &self,
+        target: u64,
+        depth: usize,
+        factory: &mut InstructionInfoFactory,
+        callees: &mut Followed,
+    ) -> Option<Kept> {
+        if let Some(found) = callees.found.get(&target) {
+            return *found;
+        }
+        let known = self.bodies.get(target);
+        if depth + 1 == MAX_CALL_DEPTH {
+            let found = match known {
+                Some((found, _)) => found,
+                None => self.last_body(target, factory, callees),
+            };
+            callees.found.insert(target, found);
+            return found;
+        }
+        if callees.uniform
+            && let Some((found, true)) = known
+        {
+            callees.skipped.push(target);
+            return found;
+        }
+        // From here on it matters which bodies the ones that were not walked
+        // call. One that a body before it calls was asked about there.
+        for skipped in std::mem::take(&mut callees.skipped) {
+            if !callees.found.contains_key(&skipped) {
+                let found = self.body(skipped, depth + 1, factory, callees);
+                callees.found.insert(skipped, found);
+            }
+        }
+        if let Some(found) = callees.found.get(&target) {
+            return *found;
+        }
+        let found = self.body(target, depth + 1, factory, callees);
+        callees.found.insert(target, found);
+        if callees.uniform {
+            callees.uniform = self.bodies.active() && {
+                let last = match known {
+                    Some((last, _)) => last,
+                    None => self.last_body(target, factory, callees),
+                };
+                if last == found {
+                    self.bodies.keep(target, found, true);
+                }
+                last == found
+            };
+        }
+        found
+    }
+
+    /// [`Self::body`] at the last depth, which asks about no other body and
+    /// leaves `callees` as it is.
+    fn last_body(
+        &self,
+        target: u64,
+        factory: &mut InstructionInfoFactory,
+        callees: &mut Followed,
+    ) -> Option<Kept> {
+        let found = self.body(target, MAX_CALL_DEPTH, factory, callees);
+        self.bodies.keep(target, found, false);
+        found
+    }
+
+    /// The walk of the body at `target` for [`Self::kept`].
+    fn body(
+        &self,
+        target: u64,
+        depth: usize,
+        factory: &mut InstructionInfoFactory,
+        callees: &mut Followed,
+    ) -> Option<Kept> {
+        #[cfg(test)]
+        BODY_WALKS.with(|count| count.set(count.get() + 1));
+        self.walk(
+            target,
+            RAX,
+            Mode::Callee,
+            false,
+            depth,
+            factory,
+            callees,
+            None,
+        )
+        .map(|inner| Kept {
+            keeps: inner.keeps,
+            named_only: inner.named_only,
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bodies walked on this thread ([`CallerIndex::body`]).
+    static BODY_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bodies one walk from a caller has asked about ([`CallerIndex::kept`]).
+#[derive(Debug)]
+struct Followed {
+    found: HashMap<u64, Option<Kept>>,
+    /// Every answer of `found` is the one of the last depth.
+    uniform: bool,
+    /// Bodies whose answer was known, in the order they were asked about.
+    /// They and those they call are not in `found`. While `uniform` is set
+    /// that changes no answer.
+    skipped: Vec<u64>,
+}
+
+impl Default for Followed {
+    fn default() -> Self {
+        Self {
+            found: HashMap::new(),
+            uniform: true,
+            skipped: Vec::new(),
+        }
+    }
+}
+
+impl Followed {
+    /// A walk that takes the answers `found` for granted.
+    fn given(found: HashMap<u64, Option<Kept>>) -> Self {
+        Self {
+            found,
+            uniform: false,
+            skipped: Vec::new(),
+        }
+    }
+}
+
+/// Instructions from which on a walk counts as a long one.
+const LONG_WALK: usize = 128;
+/// How many long walks for each call of the image it takes until an index keeps
+/// what bodies say, and the bounds of that number. In an ordinary program most
+/// walks end after a few instructions, and nothing has to be kept.
+const LONG_WALKS_PER_CALL: usize = 4;
+const MANY_LONG_WALKS: Range<usize> = if cfg!(test) { 64..64 } else { 1 << 14..1 << 18 };
+/// The most answers kept, eight bytes each. An image with few calls has two
+/// places for each, rounded up to a power of two.
+const MAX_KNOWN_BODIES: usize = 1 << 18;
+
+/// What bodies of the image's code say of RAX at the last depth
+/// ([`CallerIndex::kept`]), once many walks were long: without it, a file of
+/// calls alone has every body walked again for each of 512 calls behind each
+/// of 512 calls behind each call.
+///
+/// An answer is whether the body says the same one level up (8), whether it
+/// reads RAX (4), and the two parts of [`Kept`].
+#[derive(Debug, Default)]
+struct KnownBodies(LateTable);
+
+impl KnownBodies {
+    fn count_long(&self, calls: usize) {
+        let many = (LONG_WALKS_PER_CALL * calls).clamp(MANY_LONG_WALKS.start, MANY_LONG_WALKS.end);
+        self.0.count(many, || (2 * calls).min(MAX_KNOWN_BODIES));
+    }
+
+    fn active(&self) -> bool {
+        self.0.active()
+    }
+
+    /// What the body at `target` says, and whether it is known to say the same
+    /// one level up.
+    fn get(&self, target: u64) -> Option<(Option<Kept>, bool)> {
+        let said = self.0.get(target, |_| true)?;
+        let found = (said & 4 == 0).then_some(Kept {
+            keeps: said & 2 != 0,
+            named_only: said & 1 != 0,
+        });
+        Some((found, said & 8 != 0))
+    }
+
+    fn keep(&self, target: u64, found: Option<Kept>, both: bool) {
+        let said = found.map_or(4, |kept| {
+            u8::from(kept.keeps) << 1 | u8::from(kept.named_only)
+        });
+        self.0.keep(target, u8::from(both) << 3 | said, |_| true);
     }
 }
 
@@ -3127,7 +3301,7 @@ pub struct Outcome {
 }
 
 /// What a walk of a callee's body says to the walk that reached its call.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Kept {
     /// [`Outcome::keeps`]
     keeps: bool,
@@ -3375,6 +3549,7 @@ impl CodeScan {
             takers: Mutex::default(),
             uses: Mutex::default(),
             left: Mutex::default(),
+            bodies: KnownBodies::default(),
             arm32: None,
             functions: Vec::new(),
             no_go: false,
@@ -4432,6 +4607,13 @@ fn is_block_load(instruction: &Instruction) -> bool {
     ) && instruction.op0_kind() == OpKind::Register
         && instruction.op1_kind() == OpKind::Memory
         && !instruction.has_op_mask()
+}
+
+/// Whether an instruction of an x86-64 function makes a value in RAX for a
+/// return and for nothing else ([`written::makes_a_result`], for RAX alone), and
+/// the value reaches one of `returns`, the addresses of returns.
+pub(super) fn makes_an_integer_result(ir: &FunctionIr, returns: &[u64]) -> bool {
+    written::makes(ir, RAX, Some(returns))
 }
 
 /// Whether an instruction of the function writes XMM0 (or YMM0, ZMM0) or

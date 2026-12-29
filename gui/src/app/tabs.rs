@@ -287,7 +287,7 @@ impl ZwordApp {
         if tab.session.attached || tab.dormant.is_some() || tab.path().is_none() {
             return false;
         }
-        if let Some(workspace) = tab.workspace(self.zoom, self.window) {
+        if let Some(workspace) = tab.shelf_place(self.zoom, self.window) {
             self.shelf.put(workspace);
         }
         let ctx = self.ctx.clone();
@@ -305,9 +305,11 @@ impl ZwordApp {
     pub(super) fn reload_active(&mut self, path: PathBuf) {
         let meta = std::mem::take(&mut self.tabs[self.active].meta);
         let uid = self.tabs[self.active].uid;
+        let firmware = self.tabs[self.active].firmware.take();
         // Stop the old server before starting the new one.
         self.tabs[self.active] = Tab::new(&self.ctx, LaunchOptions::default());
         let mut fresh = Tab::new(&self.ctx, LaunchOptions::default());
+        fresh.firmware = firmware;
         if self.load(&mut fresh, path, None) {
             fresh.uid = uid;
             fresh.meta = meta;
@@ -385,6 +387,7 @@ impl ZwordApp {
                     closed_at: Some(index),
                     ..tab.meta.clone()
                 },
+                firmware: tab.firmware.clone(),
                 ..Default::default()
             });
             if self.closed.len() > CLOSED_LIMIT {
@@ -419,11 +422,11 @@ impl ZwordApp {
         let Some(saved) = self.closed.pop() else {
             return;
         };
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| !tab.session.attached && tab.path() == Some(saved.path.as_path()))
-        {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            !tab.session.attached
+                && tab.path() == Some(saved.path.as_path())
+                && tab.firmware == saved.firmware
+        }) {
             self.activate(index);
             return;
         }
@@ -431,6 +434,7 @@ impl ZwordApp {
         let place = meta.closed_at.take();
         let mut tab = Tab::dormant(&self.ctx, saved.path, saved.workspace);
         tab.meta = meta;
+        tab.firmware = saved.firmware;
         let index = reopen_index(
             place,
             self.new_tab_index(),
@@ -711,7 +715,7 @@ impl ZwordApp {
     pub(super) fn shelve(&mut self, tab: &Tab) {
         if self.options.screenshot.is_none()
             && !tab.session.attached
-            && let Some(workspace) = tab.workspace(self.zoom, self.window)
+            && let Some(workspace) = tab.shelf_place(self.zoom, self.window)
         {
             self.shelf.put(workspace);
         }
@@ -761,7 +765,7 @@ impl ZwordApp {
                 return;
             };
             let (zoom, window) = (self.zoom, self.window);
-            if let Some(workspace) = self.tabs[index].workspace(zoom, window) {
+            if let Some(workspace) = self.tabs[index].shelf_place(zoom, window) {
                 self.shelf.put(workspace);
             }
             let ctx = self.ctx.clone();
