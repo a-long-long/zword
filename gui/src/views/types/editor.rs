@@ -588,7 +588,8 @@ impl TypeEditor {
         {
             _ if self.text.trim().is_empty() => {
                 ui.label(
-                    text::caption("Write a struct, union, enum or typedef.").color(palette().text_muted),
+                    text::caption("Write a struct, union, enum or typedef.")
+                        .color(palette().text_muted),
                 );
             }
             Some((_, Err(message))) => {

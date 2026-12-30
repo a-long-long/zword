@@ -493,9 +493,13 @@ impl Printer<'_> {
                 let Some(low) = self.input_of(reads, args, pair.low.root.as_str()) else {
                     return false;
                 };
-                match (result, bits) {
+                let low_half = result == pair.low.root.as_str();
+                if !low_half && result != pair.high.root.as_str() {
+                    return false;
+                }
+                match (low_half, bits) {
                     // The low half: the product modulo 2^bits.
-                    (name, 32 | 64) if name == pair.low.root.as_str() => {
+                    (true, 32 | 64) => {
                         let _ = write!(line.text, "{}(", typed(bits, true));
                         self.typed_low(line, low, bits, false);
                         line.text.push_str(" * ");
@@ -506,7 +510,7 @@ impl Printer<'_> {
                     }
                     // The high half: the product in the next wider type,
                     // shifted down by the width.
-                    (name, 32 | 64) if name == pair.high.root.as_str() => {
+                    (false, 32 | 64) => {
                         let (wide, narrow) = match (bits, signed) {
                             (64, false) => ("unsigned __int128", "uint64_t"),
                             (64, true) => ("__int128", "int64_t"),

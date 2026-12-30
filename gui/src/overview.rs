@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::mcp::tools::{Status, hex, parse_address};
 use crate::remote::Remote;
-use crate::theme::{self, palette, fonts, text, tokens, widgets};
+use crate::theme::{self, fonts, palette, text, tokens, widgets};
 use crate::views::inspection::{Action, ByteRange};
 use crate::worker::Worker;
 
@@ -1224,7 +1224,8 @@ fn segments_view(ui: &mut Ui, summary: &Summary, digits: usize) -> Option<Action
                     3 => {
                         right_cell(
                             ui,
-                            text::code(offset_text(segment.file_offset)).color(palette().observed_bytes),
+                            text::code(offset_text(segment.file_offset))
+                                .color(palette().observed_bytes),
                             None,
                         );
                     }
@@ -1448,7 +1449,8 @@ fn sections_view(ui: &mut Ui, summary: &Summary, digits: usize) -> Option<Action
                     3 => {
                         right_cell(
                             ui,
-                            text::code(offset_text(section.file_offset)).color(palette().observed_bytes),
+                            text::code(offset_text(section.file_offset))
+                                .color(palette().observed_bytes),
                             None,
                         );
                     }

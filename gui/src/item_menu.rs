@@ -22,7 +22,7 @@
 use egui::{Button, Key, KeyboardShortcut, Modifiers, Response, Ui};
 
 use crate::shortcuts;
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 
 /// What was right-clicked.
 #[derive(Clone, Debug, PartialEq, Eq)]

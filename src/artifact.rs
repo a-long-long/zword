@@ -1295,9 +1295,9 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
             Some(crate::pe_resources::RESOURCE_ONLY_MESSAGE)
         }
         ArtifactKind::Ne
-            if image
-                .as_ref()
-                .is_some_and(|info| info.format == crate::ne::FORMAT && info.segments.is_empty()) =>
+            if image.as_ref().is_some_and(|info| {
+                info.format == crate::ne::FORMAT && info.segments.is_empty()
+            }) =>
         {
             Some(crate::ne::RESOURCE_ONLY_MESSAGE)
         }

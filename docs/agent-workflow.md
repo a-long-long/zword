@@ -148,7 +148,7 @@ For a Unix MCP profile, use the executable's direct canonical path as the first 
 | Attach to the running program | `debug_open` (`profile` or `socket`; `slide`, `load_address`, `module` override the load address) | `zword debug <target> --socket PATH` or `zword debug <target> -- gdbserver - ./prog` |
 | Stop at a function or address | `debug_breakpoint` (`function`, `static_address` or run-time `address`; `kind` hardware) | `--do break:NAME`, `--do break:s0xSTATIC`, `--do hbreak:0xRUNTIME`, `--do clear:...` |
 | Run to the next stop | `debug_run` (`continue`, `step`, `wait`, `interrupt`; `timeout_ms` up to 30000) | `--do continue`, `--do step` |
-| Registers, memory, the last stop | `debug_read` (`what` stop, registers, memory, breakpoints, state) | `--do regs`, `--do mem:0xADDR:64`, `--do stop` |
+| Registers, memory, threads, frames (approximate call stack), the last stop | `debug_read` (`what` stop, registers, memory, threads, frames, breakpoints, state) | `--do regs`, `--do mem:0xADDR:64`, `--do frames`, `--do stop` |
 | Detach or kill | `debug_close` | at the end of the `--do` list, or `--do kill` |
 
 A stop answer has `observed` (read from the process at that moment: stop reason, `pc`, registers, instruction bytes, console output), `decoded` (zword's decoding of those bytes) and `mapping` (inferred: the slide and where it came from — the auxv entry, the svr4 library list for `module`, qOffsets, or yours — the static address, `stored_bytes_match`, zword's function and the pseudocode line of the pc). A `continue` that does not stop within `timeout_ms` answers `status: "running"`, which is not a stop: call `debug_run` with `wait` or `interrupt`. `lost` means the connection ended.

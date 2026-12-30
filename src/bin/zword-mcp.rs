@@ -6714,7 +6714,8 @@ impl Zword {
                         _ => "partial",
                     }
                 }
-                // The segments of a plain DOS program are inferred: partial.
+                // The segments of a plain DOS program are inferred from its
+                // relocation table: partial when its image opens.
                 artifact::ArtifactKind::Mz => {
                     if info.image.is_some() {
                         "partial"
@@ -13081,7 +13082,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = true
         ),
-        description = "Read from the process of an open debugger connection (debug_open first), by path or binary_id. what: stop (default: the last stop again, with a fresh mapping to zword's function and pseudocode line; repeat it when mapping.status is preparing), registers (names optional; brief shows the integer core registers, detail full every register), memory (address = run-time, or static_address / function = zword's address moved by the slide; length up to 65536; hex and text), breakpoints, or state (connection, server features, load address, slide and its source). Registers and memory are observed from the stopped process at this moment; mapping keys are inferred. A running target answers failed: use debug_run wait or interrupt first."
+        description = "Read from the process of an open debugger connection (debug_open first), by path or binary_id. what: stop (default: the last stop again, with a fresh mapping to zword's function and pseudocode line; repeat it when mapping.status is preparing), registers (names optional; brief shows the integer core registers, detail full every register), memory (address = run-time, or static_address / function = zword's address moved by the slide; length up to 65536; hex and text), threads (paged; detail full reads each pc), frames (an approximate call stack of one thread, limit up to 64, from the frame pointer chain and a stack scan, with each frame's inferred mapping), breakpoints, or state (connection, server features, load address, slide and its source). Registers, memory and frames are observed from the stopped process at this moment; mapping keys are inferred. A running target answers failed: use debug_run wait or interrupt first."
     )]
     async fn debug_read(
         &self,

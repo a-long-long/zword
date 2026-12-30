@@ -15,7 +15,7 @@
 - **GDB RSP 调试客户端**：`src/debugger.rs`、`src/debugger/`（`client`、`link`、`rsp`、`tdesc`）。支持 stdio 管道与 Unix-domain socket 两种传输（不做网络连接）；断点（软件/硬件）、观察点（write/read/access）、寄存器/内存读写、线程列表、`continue`/`step`（含单线程 `step`）/`wait`/`interrupt`、`close`（kill 或 detach）；支持架构 `X86_64`、`Aarch64`（其他架构回退为通用处理）；支持从 `auxv`、svr4 库表、`qOffsets` 或显式参数推导 slide / load address。
 - **MCP 工具**（`src/bin/zword-mcp.rs` + `src/bin/zword_mcp/debugger.rs`，实现位于 `src/onecall/debugger.rs`）：
   - `debug_open`：`profile`（服务端配置的命名命令）或 `socket`，可用 `slide` / `load_address` / `module` / `advance` 覆盖；每个二进制每个会话一个连接。
-  - `debug_read`：`what` = `stop` / `registers` / `memory` / `threads` / `breakpoints` / `state`。
+  - `debug_read`：`what` = `stop` / `registers` / `memory` / `threads` / `frames` / `breakpoints` / `state`；`frames` 用帧指针链（rbp / x29）与受界栈扫描给出近似调用栈，逐帧映射到函数/伪代码行并标注 `via`（`stop` / `frame_chain` / `stack_scan`），明确是观测地址 + 推断映射、不是 CFI 展开。
   - `debug_breakpoint`：`action` = `set` / `clear`；`kind` = `software` / `hardware` / `write` / `read` / `access`；位置为运行地址 `address`、静态地址 `static_address` 或函数名 `function`。
   - `debug_run`：`action` = `continue` / `step` / `wait` / `interrupt`，带 `timeout_ms`（默认 2000，最大 30000）。
   - `debug_write`：`what` = `memory` / `register`（保留 `caller_change` 与 `observed.before/after` 的区分）。
@@ -97,8 +97,9 @@
 - [x] 第 2 期：条件断点（客户端在停靠点用观测寄存器求值，false 自动继续，见下）
 - [x] 第 2 期：变量监视（表达式列表，停靠时基于观测寄存器求值并以观测色显示）
 - [x] 第 2 期：调试会话保存与恢复（按二进制的 workspace 记录 profile/Load address/断点与条件/监视表达式，连接后自动重设断点，见下）
-- [ ] 第 2 期：调用栈近似
-- [ ] 第 3 期（可选）：原生调试后端；模拟执行视图
+- [x] 第 2 期：调用栈近似（引擎 `debug_read what=frames` + GUI 调用栈区，点击帧跳转，见下）
+- [x] 第 3 期（可选）：模拟执行视图（Debug 面板 Simulation 区接入 `emulate_function` / `emulate_until`，展示停止原因、返回值、调用行、写入内存与寄存器，见下）
+- [ ] 第 3 期（可选）：原生调试后端（Win32 Debug API / ptrace，未实现）
 
 ## Windows 手工验证备注（2026-12-28）
 
@@ -142,3 +143,10 @@
 - **未连接时的 planned 列表**：断点区标题计数含 planned 条目，并在下方以 `planned (set again when a session opens)` 列出每条计划的地址/kind/长度/条件，`×` 触发 `DebugAction::RemovePlanned` 只从计划与本地条件中移除，不发引擎请求（会保留同位置其他计划条目的条件）。
 - **同步规则**：手动 Set 时写入/替换计划（同 kind、同 length、同归一化位置视为同一条），Clear（表单或列表行 `×`）同时移除计划；空位置的条目不会进入计划。
 - **测试**：`a_saved_plan_round_trips_and_old_saves_default`、`adopting_a_plan_replaces_conditions_and_returns_what_to_set`、`a_plan_round_trips_the_inputs_breakpoints_and_watches`、`planning_replaces_the_same_place_and_unplanning_removes_it`、`the_debug_plan_comes_back_with_the_workspace`（含旧工作区无 `debug` 字段的兼容读取）。
+
+## 调用栈近似与模拟执行视图备注（2026-12-29）
+
+- **调用栈近似（第 2 期收尾）**：引擎 `debug_read what=frames`（`src/onecall/debugger.rs::frames_reply` / `approximate_stack`），参数 `thread`、`limit`（默认 16，上限 64）。顶帧取停靠线程的 pc；其后优先沿帧指针链（x86-64 `rbp`、AArch64 `x29`）读 `[fp]` 保存的旧 fp 与 `[fp+8]` 返回地址，并校验 fp 递增且返回地址落在映像可执行段；帧链不足 2 帧时在 `sp` 起的 4096 字节栈窗口内按 8 字节对齐扫描形似返回地址的值（标为 `stack_scan`）。每帧给出观测的 `pc`、`via`（`stop`/`frame_chain`/`stack_scan`）、`frame_address`（栈槽或下一帧 fp）与推断的 `mapping`（经 slide 映射到函数/伪代码行）；`status` 为 `partial` 时 `partial_reasons` 说明帧链中断、slide 未知或栈扫描启发式等限制。明确只是近似，不是 CFI 展开。GUI 在 Debug 面板新增“Call stack”区（`DebugSession::frames`），每帧带 `Go` 按钮经 `DebugAction::FollowFrame` 跳转映射位置；Open/Run 停靠与 Refresh 时会请求 `frames`，新停止/关闭时清空。单元测试覆盖引擎帧链、栈扫描回退、limit/非支持架构，以及 GUI 的 MCP 解析、worker 请求/回复与会话状态。
+- **模拟执行视图（第 3 期）**：GUI 新增 `gui/src/mcp/emulate.rs`（`emulate_function` / `emulate_until` 请求构造与报告解析）、`DebugRequest::Emulate` / `DebugReply::Emulate`，并在 Debug 面板底部加入“Simulation”折叠区：输入函数名或地址、参数、可选 Until 地址/Hit/Show（`ADDR:LEN`、`arg:N:LEN` 等原样传给引擎），Run 调 `emulate_function`，Run to 调 `emulate_until`；报告展示停止原因与地址、指令数、返回值（十六进制/十进制与可打印文本）、`partial_reasons`/`message`，以及 Calls（含跳转按钮）、Memory written（地址/长度/区域/字节/文本）与 Registers 折叠表。模拟执行在引擎内完成，不依赖调试连接，因此无需打开连接即可运行；所有结果按推断色显示（模拟结果是模型推断，不是进程观测）。
+- **验证范围**：以上改动在 Linux aarch64 环境下通过 `cargo test --manifest-path gui/Cargo.toml --lib`（1000 项，含新增测试）、引擎 `cargo test --lib onecall::debugger::frame_tests` 与 `cargo clippy --all-targets --locked`；未在本机运行真实 gdbserver/QEMU 窗口验证（第 1 期待办的 Unix 侧验证仍未闭环，Windows 侧的 gdbserver 窗口验证记录见上）。
+- **原生调试后端（第 3 期可选）**：仍未实现。该项需分别实现并平台测试 Win32 Debug API（`DebugActiveProcess`/`WaitForDebugEvent`/`GetThreadContext`/硬件断点）与 Linux `ptrace`，并抽象到 `debugger::client` 的操作接口、通过安全评审；当前环境无法验证 Windows 侧，且工作量大，留待后续单独推进。

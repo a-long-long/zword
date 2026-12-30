@@ -26,6 +26,11 @@ pub const MAX_REGISTER_NAMES: usize = 64;
 /// Threads one `threads` page lists by default, and at most.
 pub const DEFAULT_THREAD_PAGE: usize = 64;
 pub const MAX_THREAD_PAGE: usize = 256;
+/// Frames one `frames` call walks by default, and at most.
+pub const DEFAULT_FRAME_COUNT: usize = 16;
+pub const MAX_FRAME_COUNT: usize = 64;
+/// Bytes of stack scanned for return addresses when the frame chain is short.
+const STACK_SCAN_BYTES: usize = 4096;
 /// Stale breakpoint hits one run call resumes past at most.
 const MAX_STALE_HITS: u64 = 4096;
 /// Library events (loader notifications) one run call handles at most.
@@ -105,6 +110,11 @@ pub enum Action {
         offset: usize,
         limit: usize,
     },
+    /// An approximate call stack of one thread.
+    Frames {
+        thread: Option<String>,
+        limit: usize,
+    },
     Memory {
         at: Location,
         length: usize,
@@ -155,6 +165,7 @@ impl Action {
             Self::Stop => "stop",
             Self::Registers { .. } => "registers",
             Self::Threads { .. } => "threads",
+            Self::Frames { .. } => "frames",
             Self::Watch { set: true, .. } => "set_watchpoint",
             Self::Watch { set: false, .. } => "clear_watchpoint",
             Self::WriteMemory { .. } => "write_memory",
@@ -189,6 +200,10 @@ impl Action {
             "threads" => Self::Threads {
                 offset: 0,
                 limit: DEFAULT_THREAD_PAGE,
+            },
+            "frames" => Self::Frames {
+                thread: verb.split_once('@').map(|(_, thread)| thread.to_owned()),
+                limit: rest.parse().unwrap_or(DEFAULT_FRAME_COUNT),
             },
             verb if verb == "regs" || verb == "registers" || verb.starts_with("regs@") => {
                 Self::Registers {
@@ -536,6 +551,14 @@ fn act(
         Action::Threads { offset, limit } => {
             threads_reply(session, connection, action, *offset, *limit, options)
         }
+        Action::Frames { thread, limit } => frames_reply(
+            session,
+            connection,
+            action,
+            thread.as_deref(),
+            *limit,
+            options,
+        ),
         Action::Watch {
             set,
             kind,
@@ -2365,6 +2388,256 @@ fn threads_reply(
     Ok(reply)
 }
 
+/// One frame of an approximate call stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApproxFrame {
+    /// Run-time program counter (for the top frame) or return address.
+    pub pc: u64,
+    /// How the frame was found: `stop`, `frame_chain` or `stack_scan`.
+    pub via: &'static str,
+    /// The frame's stack address (its frame pointer, or the stack slot the
+    /// candidate was read from), when known.
+    pub frame_address: Option<u64>,
+}
+
+/// Walk an approximate call stack from the stopped thread's registers.
+///
+/// `plausible_code` decides whether a candidate return address looks like code
+/// of the stored image (moved by the slide); `read` reads the process's stack.
+/// Frame-pointer chaining is tried first (rbp on x86-64, x29 on AArch64), and
+/// a bounded scan of the stack fills in when the chain is short (frames
+/// omitted by optimized code). This is an approximation, not CFI unwinding.
+pub(crate) fn approximate_stack(
+    arch: Arch,
+    pc: u64,
+    sp: Option<u64>,
+    fp: Option<u64>,
+    limit: usize,
+    plausible_code: &impl Fn(u64) -> bool,
+    mut read: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+) -> (Vec<ApproxFrame>, Vec<String>) {
+    let mut frames = vec![ApproxFrame {
+        pc,
+        via: "stop",
+        frame_address: fp,
+    }];
+    let mut partial_reasons = Vec::new();
+    if limit == 0 || arch == Arch::Other {
+        if arch == Arch::Other {
+            partial_reasons.push(
+                "frame chain needs x86-64 or AArch64 registers; only the stop's pc is known"
+                    .to_owned(),
+            );
+        }
+        return (frames, partial_reasons);
+    }
+    // On both x86-64 and AArch64 the stack grows downward, so a caller's frame
+    // pointer sits above the callee's. Each frame stores the saved frame pointer
+    // at [fp] and the return address at [fp + 8].
+    let mut chain = fp;
+    while frames.len() < limit
+        && let Some(fp) = chain
+    {
+        let bytes = match read(fp, 16) {
+            Ok(bytes) if bytes.len() == 16 => bytes,
+            Ok(_) => {
+                partial_reasons.push(format!(
+                    "the frame chain stopped at 0x{fp:x}: the saved frame pointer and return \
+                     address were not readable"
+                ));
+                break;
+            }
+            Err(error) => {
+                partial_reasons.push(format!("frame chain at 0x{fp:x}: {error:#}"));
+                break;
+            }
+        };
+        let saved_fp = debugger::le_value(&bytes[..8]);
+        let ret = debugger::le_value(&bytes[8..]);
+        if saved_fp <= fp || saved_fp - fp > (1 << 20) || !plausible_code(ret) {
+            partial_reasons.push(format!(
+                "the frame chain stopped at 0x{fp:x}: the next frame pointer or return \
+                 address is outside the image's code"
+            ));
+            break;
+        }
+        frames.push(ApproxFrame {
+            pc: ret,
+            via: "frame_chain",
+            frame_address: Some(saved_fp),
+        });
+        chain = Some(saved_fp);
+    }
+    if frames.len() >= 2 {
+        return (frames, partial_reasons);
+    }
+    // No usable frame chain: scan the top of the stack for values that look
+    // like return addresses into the image. These are weaker evidence.
+    let Some(sp) = sp else {
+        partial_reasons.push("no stack pointer in the observed registers".to_owned());
+        return (frames, partial_reasons);
+    };
+    let aligned = (sp + 7) & !7;
+    let mut offset = 0usize;
+    let mut scanned = Vec::new();
+    while offset < STACK_SCAN_BYTES && frames.len() < limit {
+        let length = (STACK_SCAN_BYTES - offset).min(MAX_MEMORY_READ);
+        let Ok(bytes) = read(aligned + offset as u64, length) else {
+            partial_reasons.push(format!(
+                "the stack scan stopped at 0x{:x}: the stack was not readable",
+                aligned + offset as u64
+            ));
+            break;
+        };
+        scanned.extend_from_slice(&bytes);
+        if bytes.len() < length {
+            break;
+        }
+        offset += length;
+    }
+    for slot in (0..scanned.len().saturating_sub(7)).step_by(8) {
+        if frames.len() >= limit {
+            break;
+        }
+        let candidate = debugger::le_value(&scanned[slot..slot + 8]);
+        if candidate == pc || frames.iter().any(|frame| frame.pc == candidate) {
+            continue;
+        }
+        if plausible_code(candidate) {
+            frames.push(ApproxFrame {
+                pc: candidate,
+                via: "stack_scan",
+                frame_address: Some(aligned + slot as u64),
+            });
+        }
+    }
+    if frames.len() < limit {
+        partial_reasons.push(
+            "frames past the frame chain are a stack scan for plausible return addresses, \
+             not CFI unwinding: they can include stale pointers or miss callers without a \
+             frame pointer"
+                .to_owned(),
+        );
+    }
+    (frames, partial_reasons)
+}
+
+/// `debug_read what=frames`: an approximate call stack mapped onto zword's
+/// functions and pseudocode lines.
+fn frames_reply(
+    session: &Session<'_>,
+    connection: &mut Connection,
+    action: &Action,
+    thread: Option<&str>,
+    limit: usize,
+    options: &Options,
+) -> Result<Value> {
+    if !(1..=MAX_FRAME_COUNT).contains(&limit) {
+        return Err(argument_error(format!(
+            "limit must be 1 to {MAX_FRAME_COUNT}"
+        )));
+    }
+    ensure_stopped(connection)?;
+    let stop_thread = select_for_registers(connection, thread)?;
+    let read = connection.client.read_registers()?;
+    let layout = &connection.client.layout;
+    let arch = layout.arch;
+    let register = |name: &str| -> Option<u64> {
+        layout
+            .registers
+            .iter()
+            .position(|entry| entry.name.eq_ignore_ascii_case(name))
+            .and_then(|index| {
+                read.iter()
+                    .find(|(at, _)| *at == index)
+                    .and_then(|(_, value)| value.as_deref())
+            })
+            .map(debugger::le_value)
+    };
+    let (fp_name, sp_name) = match arch {
+        Arch::X86_64 => ("rbp", "rsp"),
+        Arch::Aarch64 => ("x29", "sp"),
+        Arch::Other => ("", ""),
+    };
+    let pc = register(arch.pc());
+    let sp = register(sp_name);
+    let fp = register(fp_name);
+    let slide = slide(session, connection);
+    let image = match session.image() {
+        Ok(Ok((_, image))) => Some(image),
+        _ => None,
+    };
+    let start = slide.value.unwrap_or(0);
+    let plausible_code = |runtime: u64| {
+        let Ok(static_address) = u64::try_from(i128::from(runtime) - start) else {
+            return false;
+        };
+        image.as_ref().is_some_and(|image| {
+            image.info.segments.iter().any(|segment| {
+                segment.executable
+                    && segment.memory_size > 0
+                    && static_address >= segment.address
+                    && static_address - segment.address < segment.memory_size
+            })
+        })
+    };
+    let (frames, mut partial_reasons) = match pc {
+        Some(pc) => approximate_stack(
+            arch,
+            pc,
+            sp,
+            fp,
+            limit,
+            &plausible_code,
+            |address, length| connection.client.read_memory(address, length),
+        ),
+        None => (
+            Vec::new(),
+            vec!["no program counter in the observed registers".to_owned()],
+        ),
+    };
+    if let Some(reason) = slide.reason {
+        partial_reasons.push(format!(
+            "the slide is not known ({reason}); the mapping of each frame is tentative"
+        ));
+    }
+    let mut rows = Vec::new();
+    for (index, frame) in frames.iter().enumerate() {
+        let observed = connection
+            .client
+            .read_memory(frame.pc, 16)
+            .unwrap_or_default();
+        let mapping = map_address(session, frame.pc, start, &observed, options.detail);
+        rows.push(json!({
+            "index": index,
+            "pc": hex(frame.pc),
+            "via": frame.via,
+            "frame_address": frame.frame_address.map(hex),
+            "mapping": mapping,
+        }));
+    }
+    let mut reply = json!({
+        "status": if partial_reasons.is_empty() { "complete" } else { "partial" },
+        "binary_id": session.binary_id,
+        "action": action.name(),
+        "connection": {"state": state_name(connection)},
+        "observed": {
+            "thread": stop_thread,
+            "frames": rows,
+            "count": rows.len(),
+        },
+        "inferred": ["frames[].mapping"],
+        "note": "Observed: the top frame's pc and the return addresses read from registers and \
+                 stack. Inferred: each frame's mapping (static address, function, pseudocode \
+                 line) through the slide. This is a frame-pointer and stack-scan \
+                 approximation, not CFI unwinding.",
+    });
+    if !partial_reasons.is_empty() {
+        reply["partial_reasons"] = json!(partial_reasons);
+    }
+    Ok(reply)
+}
+
 /// Set or clear a watchpoint.
 fn watch(
     session: &Session<'_>,
@@ -2858,4 +3131,120 @@ fn watch_hit(stop: &crate::debugger::Stop) -> Option<Value> {
         return Some(json!({"kind": "unknown", "address": address.map(hex)}));
     }
     None
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use crate::debugger::tdesc::Arch;
+
+    /// A stack image at base 0x1000 with a frame-pointer chain:
+    /// fp=0x1000 -> saved_fp=0x1020, ret=0x4010_1000;
+    /// fp=0x1020 -> saved_fp=0x1040, ret=0x4010_2000;
+    /// fp=0x1040 -> saved_fp=0x0000 (the chain ends).
+    fn chain_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 256];
+        bytes[0x00..0x08].copy_from_slice(&0x1020_u64.to_le_bytes());
+        bytes[0x08..0x10].copy_from_slice(&0x4010_1000_u64.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&0x1040_u64.to_le_bytes());
+        bytes[0x28..0x30].copy_from_slice(&0x4010_2000_u64.to_le_bytes());
+        bytes[0x40..0x48].copy_from_slice(&0x0000_u64.to_le_bytes());
+        bytes[0x48..0x50].copy_from_slice(&0x4010_3000_u64.to_le_bytes());
+        bytes
+    }
+
+    /// A stack image at base 0x1000 with two stray code-looking values and no
+    /// frame chain.
+    fn scan_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 256];
+        bytes[0x08..0x10].copy_from_slice(&0x4012_3456_u64.to_le_bytes());
+        bytes[0x28..0x30].copy_from_slice(&0x4012_3333_u64.to_le_bytes());
+        bytes
+    }
+
+    fn reader(bytes: &[u8], base: u64) -> impl FnMut(u64, usize) -> Result<Vec<u8>> + '_ {
+        move |address, length| {
+            let start = address
+                .checked_sub(base)
+                .ok_or_else(|| anyhow::anyhow!("below"))? as usize;
+            let end = start.saturating_add(length).min(bytes.len());
+            if start >= end {
+                bail!("unreadable");
+            }
+            Ok(bytes[start..end].to_vec())
+        }
+    }
+
+    #[test]
+    fn frame_pointer_chain_walks_saved_frame_pointers() {
+        let bytes = chain_bytes();
+        let plausible = |address: u64| (0x4010_0000..0x4011_0000).contains(&address);
+        let (frames, reasons) = approximate_stack(
+            Arch::X86_64,
+            0x4010_0abc,
+            Some(0x1000),
+            Some(0x1000),
+            8,
+            &plausible,
+            reader(&bytes, 0x1000),
+        );
+        let pcs: Vec<_> = frames.iter().map(|frame| frame.pc).collect();
+        assert_eq!(pcs, [0x4010_0abc, 0x4010_1000, 0x4010_2000]);
+        assert_eq!(frames[0].via, "stop");
+        assert_eq!(frames[1].via, "frame_chain");
+        assert_eq!(frames[1].frame_address, Some(0x1020));
+        assert_eq!(frames[2].frame_address, Some(0x1040));
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("frame chain stopped"))
+        );
+    }
+
+    #[test]
+    fn stack_scan_fills_in_when_there_is_no_frame_chain() {
+        let bytes = scan_bytes();
+        let plausible = |address: u64| (0x4012_0000..0x4013_0000).contains(&address);
+        let (frames, reasons) = approximate_stack(
+            Arch::X86_64,
+            0x4012_0abc,
+            Some(0x1000),
+            None,
+            8,
+            &plausible,
+            reader(&bytes, 0x1000),
+        );
+        let pcs: Vec<_> = frames.iter().map(|frame| frame.pc).collect();
+        assert_eq!(pcs, [0x4012_0abc, 0x4012_3456, 0x4012_3333]);
+        assert_eq!(frames[1].via, "stack_scan");
+        assert_eq!(frames[1].frame_address, Some(0x1008));
+        assert!(reasons.iter().any(|reason| reason.contains("stack scan")));
+    }
+
+    #[test]
+    fn limit_caps_the_walk_and_other_arch_only_reports_the_stop() {
+        let bytes = chain_bytes();
+        let plausible = |_: u64| true;
+        let (frames, _) = approximate_stack(
+            Arch::X86_64,
+            0x4010_0abc,
+            Some(0x1000),
+            Some(0x1000),
+            2,
+            &plausible,
+            reader(&bytes, 0x1000),
+        );
+        assert_eq!(frames.len(), 2);
+        let (frames, reasons) = approximate_stack(
+            Arch::Other,
+            0x4010_0abc,
+            Some(0x1000),
+            Some(0x1000),
+            8,
+            &plausible,
+            reader(&bytes, 0x1000),
+        );
+        assert_eq!(frames.len(), 1);
+        assert!(reasons[0].contains("x86-64 or AArch64"));
+    }
 }

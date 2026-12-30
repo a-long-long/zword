@@ -30,7 +30,7 @@ use crate::mcp::calls::CallDirection;
 use crate::mcp::tools::{ReferenceRow, Status};
 use crate::mcp::xrefs::XrefTarget;
 use crate::overview::{Col, Measure, cell};
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 use crate::worker::Worker;
 use crate::worker::calls::{Level, Levels};
 

@@ -20,7 +20,7 @@ use crate::mcp::tools::Status;
 use crate::mcp::xrefs::{XrefKind, XrefPage, XrefRow, XrefTarget};
 use crate::overview::{Col, Measure, cell, error_line, status_badge};
 use crate::remote::Remote;
-use crate::theme::{palette, fonts, text, widgets};
+use crate::theme::{fonts, palette, text, widgets};
 use crate::worker::Worker;
 use crate::worker::xrefs::{Lookup, LookupFn, read_preview, read_xrefs};
 
@@ -383,7 +383,8 @@ impl Xrefs {
                     ui.scope(|ui| {
                         ui.set_max_width(room);
                         ui.add(
-                            egui::Label::new(text::code(&name).color(palette().code_text)).truncate(),
+                            egui::Label::new(text::code(&name).color(palette().code_text))
+                                .truncate(),
                         )
                         .on_hover_text(hover);
                     });
@@ -694,7 +695,11 @@ fn xref_cell(
                 let job = match offset {
                     Some(offset) => text::baseline_job(&[
                         (name, text::code_font(ui.style()), color),
-                        (&format!("+{offset}"), fonts::code_meta(), palette().text_muted),
+                        (
+                            &format!("+{offset}"),
+                            fonts::code_meta(),
+                            palette().text_muted,
+                        ),
                     ]),
                     None => name_with_suffix(ui, name, None, color),
                 };

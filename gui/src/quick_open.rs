@@ -36,7 +36,7 @@ use crate::menu::{Command, TabEntry};
 use crate::model::NameSource;
 use crate::remote::Remote;
 use crate::theme::widgets::{self, RowState};
-use crate::theme::{palette, fonts, text, tokens};
+use crate::theme::{fonts, palette, text, tokens};
 use crate::views::{function_list, pseudocode};
 use crate::worker::Worker;
 
@@ -1625,8 +1625,11 @@ fn result_row(ui: &mut Ui, hit: &Hit, selected: bool, layout: &RowLayout) -> Res
         let address = painter.layout_job(address_job(style, hit, layout, selected));
         let name_width = keys_left - tokens::S5 - name_left;
         let name = painter.layout_job(name_job(style, hit, layout, selected, name_width));
-        let kind =
-            painter.layout_no_wrap(hit.column().to_owned(), fonts::caption(), palette().text_muted);
+        let kind = painter.layout_no_wrap(
+            hit.column().to_owned(),
+            fonts::caption(),
+            palette().text_muted,
+        );
         let top = (rect.center().y - name.size().y / 2.0).round();
         let bottom = top + name.size().y;
         painter.galley(pos2(left, top), address, palette().text);
@@ -2025,7 +2028,11 @@ mod tests {
         assert_eq!(lit[0].format.color, crate::theme::palette().text_strong);
         let plain = &job.sections[0];
         assert_eq!(&job.text[range(plain)], "str");
-        assert_eq!(plain.format.color, crate::theme::palette().text, "a file symbol in `text`");
+        assert_eq!(
+            plain.format.color,
+            crate::theme::palette().text,
+            "a file symbol in `text`"
+        );
         assert_eq!(plain.format.font_id, text::code_font(&ctx.global_style()));
         assert_eq!(plain.format.font_id.size, tokens::CODE);
         let address = address.unwrap();

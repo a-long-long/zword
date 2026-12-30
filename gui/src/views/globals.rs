@@ -688,8 +688,10 @@ impl GlobalsView {
                 }
                 ui.label(text::caption(line)).on_hover_text(tip);
                 if matches!(&self.refs, Some(Ok(read)) if read.cut) {
-                    ui.label(text::caption(format!("{} Cut", text::WARN_GLYPH)).color(palette().warn))
-                        .on_hover_text("The function has more blocks than were read");
+                    ui.label(
+                        text::caption(format!("{} Cut", text::WARN_GLYPH)).color(palette().warn),
+                    )
+                    .on_hover_text("The function has more blocks than were read");
                 }
             }
         });
@@ -760,7 +762,8 @@ impl GlobalsView {
                 let response = match column {
                     0 => cell(
                         ui,
-                        text::code(text::addr_col(global.address, digits)).color(palette().observed),
+                        text::code(text::addr_col(global.address, digits))
+                            .color(palette().observed),
                         Some(&tip),
                     ),
                     1 => cell(

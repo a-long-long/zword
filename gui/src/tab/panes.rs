@@ -459,7 +459,8 @@ impl Tab {
         self.request_main_graph();
         // The graph is a canvas, not a listing: the panel surface, with the
         // inset the inspector's copy has.
-        ui.painter().rect_filled(ui.max_rect(), 0.0, palette().bg_panel);
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, palette().bg_panel);
         let focused = self.panes.focus == Pane::Pseudocode && !self.pinned_has_keys();
         let (back, window) = code_pane_header(ui, "Graph", "", focused, |ui| {
             let back = ui

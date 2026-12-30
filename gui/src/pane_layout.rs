@@ -17,7 +17,7 @@ use egui::containers::panel::PanelState;
 use egui::{Id, Rect, Role, Sense, Ui, WidgetInfo, pos2, vec2};
 
 use crate::rails::{self, Rail};
-use crate::theme::{palette, fonts, tokens, widgets};
+use crate::theme::{fonts, palette, tokens, widgets};
 
 /// Width of a folded side pane: a strip with its name.
 pub const FOLD_W: f32 = tokens::HEADER_H;

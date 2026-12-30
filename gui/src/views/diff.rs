@@ -40,7 +40,7 @@ use crate::mcp::xrefs::XrefTarget;
 use crate::model::BinaryState;
 use crate::overview::{Col, Measure, cell, error_line, status_badge, warning_line};
 use crate::remote::Remote;
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 use crate::worker::Worker;
 
 /// Another open tab, as the app lists it each frame.
@@ -1025,7 +1025,8 @@ impl DiffPane {
                         if let Some(id) = &peer.binary_id {
                             cell(
                                 ui,
-                                text::code_meta(id.get(..16).unwrap_or(id)).color(palette().observed),
+                                text::code_meta(id.get(..16).unwrap_or(id))
+                                    .color(palette().observed),
                                 Some(&format!("Binary {id}")),
                             );
                         }

@@ -22,7 +22,7 @@ use egui::{
 };
 
 use crate::model::{Activity, AppState, BinaryState, ServerState};
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 
 /// What the window adds to a tab's own state.
 #[derive(Clone, Debug, Default)]
@@ -77,7 +77,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, show_log: &mut bool, extra: &Extr
                 let analysis = analysis_words(analysis);
                 if *attention {
                     ui.label(
-                        text::caption(format!("{} {analysis}", text::WARN_GLYPH)).color(palette().warn),
+                        text::caption(format!("{} {analysis}", text::WARN_GLYPH))
+                            .color(palette().warn),
                     );
                 } else {
                     ui.label(text::caption(analysis));
@@ -499,10 +500,12 @@ fn error_label(ui: &mut Ui, raw: &str) -> Option<ErrorClick> {
     let line = one_line(&shown.message);
     let response = ui
         .add(
-            egui::Label::new(text::caption(format!("{} {line}", text::BAD_GLYPH)).color(palette().bad))
-                .truncate()
-                .show_tooltip_when_elided(false)
-                .sense(Sense::click()),
+            egui::Label::new(
+                text::caption(format!("{} {line}", text::BAD_GLYPH)).color(palette().bad),
+            )
+            .truncate()
+            .show_tooltip_when_elided(false)
+            .sense(Sense::click()),
         )
         .on_hover_ui(|ui| {
             ui.set_max_width(tokens::MIN_CENTER);

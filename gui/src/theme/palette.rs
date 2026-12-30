@@ -322,7 +322,10 @@ mod tests {
                     let ratio = contrast(color, bg);
                     assert!(ratio >= 3.0, "{theme}: {color:?} on {bg:?}: {ratio:.2}");
                 }
-                assert!(color.g() > color.r() && color.g() > color.b(), "{theme}: green");
+                assert!(
+                    color.g() > color.r() && color.g() > color.b(),
+                    "{theme}: green"
+                );
             }
             assert!(luminance(p.nav_arrow_hover) > luminance(p.nav_arrow));
             assert!(luminance(p.nav_arrow) > luminance(p.nav_arrow_pressed));

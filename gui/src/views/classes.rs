@@ -34,7 +34,7 @@ use crate::mcp::tools::Status;
 use crate::mcp::xrefs::XrefTarget;
 use crate::overview::{Col, Measure, cell, error_line, status_badge};
 use crate::remote::Remote;
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 use crate::worker::Worker;
 
 /// The pages of one source's class list.
@@ -1098,7 +1098,11 @@ impl View<'_> {
                         palette().observed,
                         "Read from the image's RTTI structures and symbols",
                     ),
-                    _ => ("Metadata", palette().observed, "Read from the image's metadata"),
+                    _ => (
+                        "Metadata",
+                        palette().observed,
+                        "Read from the image's metadata",
+                    ),
                 }
             }
             RowKind::Member(member) if member.inferred => {

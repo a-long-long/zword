@@ -292,7 +292,10 @@ fn literal_far_transfers(
         let target = if fixup.source == NeFixupSource::Selector16 {
             match &fixup.target {
                 NeFixupTarget::Segment { segment } => {
-                    match fixups.get(&pointer).map(|entry| (&entry.source, &entry.target)) {
+                    match fixups
+                        .get(&pointer)
+                        .map(|entry| (&entry.source, &entry.target))
+                    {
                         Some((NeFixupSource::Offset16, NeFixupTarget::Internal { address })) => {
                             if *address >> 16 != u64::from(*segment)
                                 || !image.is_executable_address(*address)
@@ -313,7 +316,10 @@ fn literal_far_transfers(
                     }
                 }
                 NeFixupTarget::ModuleSelector { library } => {
-                    match fixups.get(&pointer).map(|entry| (&entry.source, &entry.target)) {
+                    match fixups
+                        .get(&pointer)
+                        .map(|entry| (&entry.source, &entry.target))
+                    {
                         Some((
                             NeFixupSource::Offset16,
                             NeFixupTarget::Import {

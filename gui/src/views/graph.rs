@@ -20,7 +20,7 @@ use egui::{
 
 use crate::mcp::inspection::{GRAPH_BLOCK_LIMIT, GraphBlock, GraphDocument};
 use crate::mcp::tools::Status;
-use crate::theme::{self, palette, fonts, text, tokens, widgets};
+use crate::theme::{self, fonts, palette, text, tokens, widgets};
 
 pub use layout::{EdgeRole, Layout, Metrics};
 
@@ -646,7 +646,11 @@ fn card_frame(painter: &egui::Painter, rect: Rect, card: &CardView) {
 fn draw_title_only(painter: &egui::Painter, rect: Rect, card: &CardView) {
     card_frame(painter, rect, card);
     if card.active || card.hovered_row.is_some() {
-        let fill = if card.active { palette().select } else { palette().hover };
+        let fill = if card.active {
+            palette().select
+        } else {
+            palette().hover
+        };
         painter.rect_filled(rect.shrink(tokens::HAIRLINE), 0.0, fill);
     }
     let inner = rect.shrink(tokens::S1);
@@ -753,8 +757,11 @@ fn draw_card(
             pos2(rect.left(), top),
             vec2(rect.width(), metrics.line_h * zoom),
         );
-        let galley =
-            painter.layout_no_wrap(layout::switch_note(card.successors), mono, palette().inferred);
+        let galley = painter.layout_no_wrap(
+            layout::switch_note(card.successors),
+            mono,
+            palette().inferred,
+        );
         painter.galley(
             pos2(note.left() + pad, note.center().y - galley.size().y / 2.0),
             galley,

@@ -16,7 +16,7 @@ use egui::{Color32, FontId, Key, Modifiers, Rect, Sense, Stroke, Ui, UiBuilder, 
 use super::inspection::{Action, ByteRange};
 use crate::item_menu::{ItemAction, ItemTarget, item_menu};
 use crate::mcp::tools::HexBytes;
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 
 /// Bytes per row.
 pub const COLUMNS: u64 = 16;
@@ -788,10 +788,18 @@ fn bytes_job(
                 };
                 (format!("{byte:02x}"), glyph, byte_color(class), glyph_color)
             }
-            ByteState::Failed => ("??".into(), '?', palette().text_disabled, palette().text_disabled),
-            ByteState::Loading | ByteState::Missing => {
-                ("  ".into(), ' ', palette().text_disabled, palette().text_disabled)
-            }
+            ByteState::Failed => (
+                "??".into(),
+                '?',
+                palette().text_disabled,
+                palette().text_disabled,
+            ),
+            ByteState::Loading | ByteState::Missing => (
+                "  ".into(),
+                ' ',
+                palette().text_disabled,
+                palette().text_disabled,
+            ),
         };
         append(&mut job, &cell, font, color);
         append(&mut job, if index == 7 { "  " } else { " " }, font, color);
@@ -1316,7 +1324,12 @@ pub fn data_summary(ui: &mut Ui, summary: &DataSummary) {
                     ));
                 }
                 if let Some(value) = &facts.value {
-                    rows.push(("Holds", value.clone(), palette().code_text, Some("Inferred")));
+                    rows.push((
+                        "Holds",
+                        value.clone(),
+                        palette().code_text,
+                        Some("Inferred"),
+                    ));
                 }
                 if let Some(bytes) = &facts.bytes {
                     rows.push((
@@ -1760,7 +1773,10 @@ mod tests {
         let other = byte_color(ByteClass::Other);
         let contrast = |c: egui::Color32| crate::theme::palette::contrast(c, palette().bg_code);
         assert!(contrast(zero) < contrast(other), "zero bytes are dimmed");
-        assert!(contrast(other) < contrast(printable), "printable bytes are brighter");
+        assert!(
+            contrast(other) < contrast(printable),
+            "printable bytes are brighter"
+        );
         assert_ne!(zero, printable);
     }
 

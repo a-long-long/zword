@@ -12,7 +12,7 @@ use egui::{
 
 use crate::tabset::{TagColor, paint_marker};
 use crate::theme::widgets::{self, TabLook, TabVariant};
-use crate::theme::{palette, fonts, text, tokens};
+use crate::theme::{fonts, palette, text, tokens};
 
 /// Marks a tab that follows an agent session. Drawn before the title and
 /// never cut.
@@ -930,7 +930,11 @@ fn tab_cell(
         x += MARKER_W;
     }
     for (glyph, color, shown) in [
-        (text::BAD_GLYPH, palette().bad, tab.state == TabState::Failed),
+        (
+            text::BAD_GLYPH,
+            palette().bad,
+            tab.state == TabState::Failed,
+        ),
         (SESSION_GLYPH, palette().text_muted, tab.session),
     ] {
         if shown {
@@ -1414,7 +1418,10 @@ fn list_row(
     let mut right = rect.right() - tokens::S3;
     let mut tail = Vec::new();
     if tab.agents > 0 {
-        tail.push((text::counted(tab.agents, "agent", "agents"), palette().observed));
+        tail.push((
+            text::counted(tab.agents, "agent", "agents"),
+            palette().observed,
+        ));
     }
     if let Some(group) = group {
         tail.push((group.name.clone(), group.color.color()));

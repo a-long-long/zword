@@ -208,9 +208,9 @@ impl Measure {
     }
 
     pub fn caption(&self, ui: &Ui, text: &str) -> f32 {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(text.to_owned(), self.caption.clone(), palette().text);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), self.caption.clone(), palette().text);
         (galley.size().x + 2.0).ceil()
     }
 

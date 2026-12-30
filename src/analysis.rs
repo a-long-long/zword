@@ -10003,15 +10003,14 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                                     .then(|| slots.get(&(current + 1)))
                                     .flatten()
                             });
-                            let target = instruction
-                                .direct_target(current)
-                                .or(switched_to)
-                                .or(match ne_transfer {
+                            let target = instruction.direct_target(current).or(switched_to).or(
+                                match ne_transfer {
                                     Some(crate::ne::NeRelocation::Internal { address }) => {
                                         Some(*address)
                                     }
                                     _ => None,
-                                });
+                                },
+                            );
                             if let Some(target) = target {
                                 successors.push(target);
                             } else if ne_transfer.is_some() {

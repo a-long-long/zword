@@ -16,7 +16,7 @@ use egui::{Align, Key, KeyboardShortcut, Layout, Margin, Modifiers, RichText, Ui
 
 use crate::labels;
 use crate::shortcuts;
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 
 /// One row: a label, its value, and whether the engine observed it (as
 /// opposed to this window's own state).

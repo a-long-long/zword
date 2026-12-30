@@ -49,6 +49,7 @@ fn every_function_of_a_finished_analysis_is_saved() {
             executable: mcp.into(),
             store: store.path().to_path_buf(),
             jobs: None,
+            debug: None,
         },
         path.clone(),
     );

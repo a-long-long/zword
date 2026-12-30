@@ -1102,7 +1102,9 @@ fn metadata_bytes_needed(module: &NeModule) -> u64 {
     }
     if module.header.resource_table_offset >= 0x40 {
         end = end.max(
-            ne + u64::from(module.header.resource_table_offset) + 2 + MAX_RESOURCE_TABLE_BYTES as u64,
+            ne + u64::from(module.header.resource_table_offset)
+                + 2
+                + MAX_RESOURCE_TABLE_BYTES as u64,
         );
     }
     if module.header.nonresident_name_table_offset != 0 {

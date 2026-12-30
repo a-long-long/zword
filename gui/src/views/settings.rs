@@ -14,7 +14,7 @@ use egui::{Align, Context, Id, Layout, RichText, Ui};
 
 use crate::mcp::locate::{self, Found};
 use crate::model::Settings;
-use crate::theme::{self, palette, fonts, text, tokens, widgets};
+use crate::theme::{self, fonts, palette, text, tokens, widgets};
 
 /// The width of the path fields.
 const FIELD_W: f32 = 440.0;

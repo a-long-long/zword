@@ -16,7 +16,7 @@
 use egui::{Align, CursorIcon, Label, Layout, Sense, Ui, vec2};
 
 use crate::mcp::session::DiscoveryError;
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 use crate::views::status_bar::{self, HealthAction, NoSession};
 
 /// A filter appears above the list once there are more sessions than this.
@@ -343,8 +343,10 @@ fn filter(ui: &mut Ui, sessions: usize) -> String {
 fn error_block(ui: &mut Ui, raw: &str) {
     let error = DiscoveryError::parse(raw);
     ui.add(
-        Label::new(text::header(format!("{} {}", text::BAD_GLYPH, error.title)).color(palette().bad))
-            .truncate(),
+        Label::new(
+            text::header(format!("{} {}", text::BAD_GLYPH, error.title)).color(palette().bad),
+        )
+        .truncate(),
     );
     if !error.detail.is_empty() {
         ui.add(Label::new(text::caption(&error.detail)).wrap());

@@ -11,9 +11,10 @@
 //! ([`crate::tab`]) to move the code views.
 
 use crate::mcp::debug::{
-    BreakpointList, BreakpointReply, BreakpointRow, CloseReport, Connection, DebugState, Mapping,
-    MemoryView, RegisterList, StopReport, ThreadList, WriteReport,
+    BreakpointList, BreakpointReply, BreakpointRow, CloseReport, Connection, DebugState, FrameList,
+    Mapping, MemoryView, RegisterList, StopReport, ThreadList, WriteReport,
 };
+use crate::mcp::emulate::EmulateReport;
 use crate::mcp::tools::Status;
 use crate::worker::debug::{BreakpointAt, DebugCall, DebugReply};
 use serde::{Deserialize, Serialize};
@@ -152,6 +153,10 @@ pub struct DebugSession {
     pub stop: Option<StopReport>,
     /// Registers read with `debug_read what=registers`.
     pub registers: Vec<(String, String)>,
+    /// An approximate call stack read with `debug_read what=frames`.
+    pub frames: FrameList,
+    /// The last emulation run (`emulate_function` / `emulate_until`).
+    pub emulate: Option<EmulateReport>,
     pub threads: ThreadList,
     /// The last memory read, kept while the panel shows it.
     pub memory: Option<MemoryView>,
@@ -251,6 +256,8 @@ impl DebugSession {
             DebugReply::Registers(list) => self.apply_registers(list),
             DebugReply::Memory(view) => self.apply_memory(view),
             DebugReply::Threads(list) => self.apply_threads(list),
+            DebugReply::Frames(list) => self.apply_frames(list),
+            DebugReply::Emulate(report) => self.apply_emulate(report),
             DebugReply::Breakpoints(list) => self.apply_breakpoints(list),
             DebugReply::Breakpoint(reply) => self.apply_breakpoint(reply),
             DebugReply::State(state) => self.apply_state(state),
@@ -308,6 +315,7 @@ impl DebugSession {
         }
         self.stop = Some(report);
         self.stop_serial = self.stop_serial.wrapping_add(1);
+        self.frames = FrameList::default();
         match call {
             DebugCall::Open | DebugCall::Run | DebugCall::Stop => mapping,
             _ => None,
@@ -340,6 +348,28 @@ impl DebugSession {
         self.status = list.status.clone();
         if list.status.has_answer() {
             self.threads = list;
+            self.error = None;
+        } else {
+            self.error = Some(fallback(&list.message, list.status.label()));
+        }
+    }
+
+    fn apply_emulate(&mut self, report: EmulateReport) {
+        self.status = report.status.clone();
+        self.partial_reasons = report.partial_reasons.clone();
+        if report.status.has_answer() {
+            self.error = None;
+            self.emulate = Some(report);
+        } else {
+            self.error = Some(fallback(&report.message, report.status.label()));
+        }
+    }
+
+    fn apply_frames(&mut self, list: FrameList) {
+        self.status = list.status.clone();
+        self.partial_reasons = list.partial_reasons.clone();
+        if list.status.has_answer() {
+            self.frames = list;
             self.error = None;
         } else {
             self.error = Some(fallback(&list.message, list.status.label()));
@@ -433,6 +463,7 @@ impl DebugSession {
         self.conditions.clear();
         self.auto_continues = 0;
         self.threads = ThreadList::default();
+        self.frames = FrameList::default();
         self.memory = None;
         self.breakpoints = BreakpointList::default();
         self.error = None;
@@ -727,6 +758,91 @@ mod tests {
         assert_eq!(session.available, Some(true));
         assert!(!session.busy());
         assert_eq!(session.stop.as_ref().and_then(|s| s.pc), Some(0x401234));
+    }
+
+    #[test]
+    fn frames_apply_and_clear_on_a_new_stop_and_on_close() {
+        let mut session = DebugSession::default();
+        session.begin(DebugCall::Open);
+        session
+            .apply(
+                DebugCall::Open,
+                Ok(DebugReply::Stop(StopReport::parse(&stop_reply()))),
+            )
+            .unwrap();
+        let frames_reply = json!({
+            "status": "partial",
+            "action": "frames",
+            "observed": {
+                "thread": "1",
+                "count": 2,
+                "frames": [
+                    {"index": 0, "pc": "0x401234", "via": "stop"},
+                    {"index": 1, "pc": "0x401100", "via": "frame_chain", "frame_address": "0x7fff0010"}
+                ]
+            },
+            "partial_reasons": ["frame chain stopped"]
+        });
+        session.begin(DebugCall::Frames);
+        session.apply(
+            DebugCall::Frames,
+            Ok(DebugReply::Frames(FrameList::parse(&frames_reply))),
+        );
+        assert_eq!(session.frames.frames.len(), 2);
+        assert_eq!(session.frames.frames[1].via, "frame_chain");
+        assert_eq!(session.frames.partial_reasons, ["frame chain stopped"]);
+
+        session.begin(DebugCall::Stop);
+        session.apply(
+            DebugCall::Stop,
+            Ok(DebugReply::Stop(StopReport::parse(&stop_reply()))),
+        );
+        assert!(session.frames.frames.is_empty());
+
+        session.apply(
+            DebugCall::Frames,
+            Ok(DebugReply::Frames(FrameList::parse(&frames_reply))),
+        );
+        session.begin(DebugCall::Close);
+        session.apply(
+            DebugCall::Close,
+            Ok(DebugReply::Closed(CloseReport::parse(&json!({
+                "status": "complete",
+                "action": "close",
+                "closed_by": "kill",
+                "target": "killed"
+            })))),
+        );
+        assert!(session.frames.frames.is_empty());
+    }
+
+    #[test]
+    fn an_emulation_run_keeps_its_report_and_sets_an_error_on_failure() {
+        let mut session = DebugSession::default();
+        let reply = json!({
+            "status": "complete",
+            "function": {"address": "0x401000", "name": "decode"},
+            "stop": {"reason": "returned"},
+            "instructions": 9,
+            "return": {"rax": "0x2a"}
+        });
+        session.begin(DebugCall::Emulate);
+        session.apply(
+            DebugCall::Emulate,
+            Ok(DebugReply::Emulate(EmulateReport::parse(&reply))),
+        );
+        let report = session.emulate.as_ref().expect("a report is kept");
+        assert_eq!(report.returned, Some(0x2a));
+        assert_eq!(report.instructions, 9);
+        assert!(session.error.is_none());
+
+        let failed = json!({"status": "not_found", "message": "no such function"});
+        session.apply(
+            DebugCall::Emulate,
+            Ok(DebugReply::Emulate(EmulateReport::parse(&failed))),
+        );
+        assert_eq!(session.error.as_deref(), Some("no such function"));
+        assert_eq!(session.emulate.as_ref().unwrap().returned, Some(0x2a));
     }
 
     #[test]

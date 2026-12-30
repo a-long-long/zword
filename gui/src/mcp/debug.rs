@@ -90,6 +90,22 @@ impl Read {
         }
     }
 
+    pub fn frames(binary: BinaryRef) -> Self {
+        Self {
+            binary,
+            what: "frames".into(),
+            thread: None,
+            offset: None,
+            limit: None,
+            names: None,
+            address: None,
+            static_address: None,
+            function: None,
+            length: None,
+            detail: None,
+        }
+    }
+
     pub fn arguments(&self) -> Value {
         let mut args = json!({ "what": self.what });
         self.binary.insert(&mut args);
@@ -512,6 +528,81 @@ impl ThreadList {
             total: observed["total"].as_u64().unwrap_or_default() as usize,
             next_offset: observed["next_offset"].as_u64().map(|n| n as usize),
             stop_thread: observed["stop_thread"].as_str().map(str::to_owned),
+            message: text(v, "message"),
+        }
+    }
+}
+
+/// A row of `debug_read what=frames`: one approximate stack frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameRow {
+    pub index: usize,
+    pub pc: Option<u64>,
+    pub via: String,
+    pub frame_address: Option<u64>,
+    pub mapping: Option<Mapping>,
+}
+
+impl FrameRow {
+    pub fn parse(v: &Value) -> Self {
+        Self {
+            index: v["index"].as_u64().unwrap_or_default() as usize,
+            pc: parse_address(&v["pc"]),
+            via: text(v, "via"),
+            frame_address: parse_address(&v["frame_address"]),
+            mapping: v
+                .get("mapping")
+                .filter(|m| m.is_object())
+                .map(Mapping::parse),
+        }
+    }
+
+    /// A name for the mapped function, preferring its name over its address.
+    pub fn function_text(&self) -> Option<String> {
+        self.mapping
+            .as_ref()
+            .and_then(|m| m.function.as_ref())
+            .map(|f| {
+                f.name.clone().unwrap_or_else(|| {
+                    f.address
+                        .map(|address| format!("0x{address:x}"))
+                        .unwrap_or_else(|| "?".into())
+                })
+            })
+    }
+}
+
+/// `debug_read what=frames` reply: an approximate call stack.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FrameList {
+    pub status: Status,
+    pub frames: Vec<FrameRow>,
+    pub thread: Option<String>,
+    pub count: usize,
+    pub partial_reasons: Vec<String>,
+    pub message: String,
+}
+
+impl FrameList {
+    pub fn parse(v: &Value) -> Self {
+        let observed = &v["observed"];
+        Self {
+            status: Status::parse(&v["status"]),
+            frames: observed["frames"]
+                .as_array()
+                .map(|a| a.iter().map(FrameRow::parse).collect())
+                .unwrap_or_default(),
+            thread: observed["thread"].as_str().map(str::to_owned),
+            count: observed["count"].as_u64().unwrap_or_default() as usize,
+            partial_reasons: v["partial_reasons"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
             message: text(v, "message"),
         }
     }

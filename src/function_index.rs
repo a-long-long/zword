@@ -4580,7 +4580,12 @@ mod tests {
         };
         let loaded = nav_file::pack(
             MAGIC,
-            &[&header, rows, index.loaded.section(2), index.loaded.section(3)],
+            &[
+                &header,
+                rows,
+                index.loaded.section(2),
+                index.loaded.section(3),
+            ],
             MAX_INDEX_BYTES,
         )
         .unwrap();

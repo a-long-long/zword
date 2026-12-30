@@ -119,7 +119,8 @@ pub fn definitions() -> FontDefinitions {
     }
     let cjk = cjk_fallback();
     if let Some(data) = &cjk {
-        defs.font_data.insert("CJK-Fallback".to_owned(), data.clone());
+        defs.font_data
+            .insert("CJK-Fallback".to_owned(), data.clone());
     }
     let fallback_sans = defs
         .families

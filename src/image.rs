@@ -5021,9 +5021,7 @@ impl Image {
     /// Every relocated 16:16 far-pointer slot of a 16-bit NE module
     /// ([`crate::ne_far_refs::far_pointer_slots`]), read once. `None` for any
     /// other format.
-    pub(crate) fn ne_far_pointer_slots(
-        &self,
-    ) -> Option<&BTreeMap<u64, crate::ne::NeRelocation>> {
+    pub(crate) fn ne_far_pointer_slots(&self) -> Option<&BTreeMap<u64, crate::ne::NeRelocation>> {
         if self.info.format != crate::ne::FORMAT {
             return None;
         }

@@ -34,7 +34,7 @@ use crate::mcp::xrefs::XrefTarget;
 use crate::overview::{Col, Measure, error_line, warning_line};
 use crate::remote::Remote;
 use crate::theme::widgets::DialogButton;
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 use crate::views::inspection::{
     Action, ListColumn, ListCommand, ListContext, ListState, context_keys, list_table_with,
     take_pointer,

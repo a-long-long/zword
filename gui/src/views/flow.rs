@@ -20,7 +20,7 @@ use crate::item_menu::{ItemAction, ItemTarget};
 use crate::mcp::tools::Status;
 use crate::overview::{Col, Measure, cell, error_line, status_badge};
 use crate::remote::Remote;
-use crate::theme::{palette, fonts, text, widgets};
+use crate::theme::{fonts, palette, text, widgets};
 use crate::worker::Worker;
 use crate::worker::flow::{FlowKind, FlowPage, FlowQuestion, FlowRow, ROW_LIMIT, read_flow};
 
@@ -448,8 +448,11 @@ impl Flow {
                     if let Some(function) = request.function {
                         ui.label(text::caption("in"));
                         let name = function_name(cx, function, None);
-                        ui.add(egui::Label::new(text::code(&name).color(palette().inferred)).truncate())
-                            .on_hover_text(format!("{name}\n{}", text::addr(function)));
+                        ui.add(
+                            egui::Label::new(text::code(&name).color(palette().inferred))
+                                .truncate(),
+                        )
+                        .on_hover_text(format!("{name}\n{}", text::addr(function)));
                     }
                 });
             });
@@ -678,7 +681,11 @@ fn flow_cell(ui: &mut Ui, row: &FlowRow, column: FlowColumn, function: &str, dig
                 let job = match offset {
                     Some(offset) => text::baseline_job(&[
                         (name, text::code_font(ui.style()), palette().inferred),
-                        (&format!("+{offset}"), fonts::code_meta(), palette().text_muted),
+                        (
+                            &format!("+{offset}"),
+                            fonts::code_meta(),
+                            palette().text_muted,
+                        ),
                     ]),
                     None => name_with_suffix(ui, name, None, palette().inferred),
                 };

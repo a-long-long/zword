@@ -751,7 +751,8 @@ impl Builder {
 
     fn submenu(&mut self, title: impl Into<String>, entries: Vec<Entry>) -> &mut Self {
         let title = title.into();
-        self.entries.push(Entry::Submenu(i18n::tr(&title).to_owned(), entries));
+        self.entries
+            .push(Entry::Submenu(i18n::tr(&title).to_owned(), entries));
         self
     }
 
@@ -816,7 +817,12 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         recent.named(Command::OpenRecent(index), recent_label(path), !modal, None);
     }
     if state.recent.is_empty() {
-        recent.named(Command::OpenRecent(0), i18n::tr("No recent files").to_owned(), false, None);
+        recent.named(
+            Command::OpenRecent(0),
+            i18n::tr("No recent files").to_owned(),
+            false,
+            None,
+        );
     }
     file.submenu(Command::OpenRecent(0).label(), recent.done());
     file.separator()
@@ -836,7 +842,12 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         );
     }
     if state.sessions.is_empty() {
-        sessions.named(Command::AttachSession(0), i18n::tr("No active sessions").to_owned(), false, None);
+        sessions.named(
+            Command::AttachSession(0),
+            i18n::tr("No active sessions").to_owned(),
+            false,
+            None,
+        );
     }
     let interop = doc && !state.interop_busy;
     file.item(Command::SavePseudocode, interop && function)
