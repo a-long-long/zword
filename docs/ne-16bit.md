@@ -592,6 +592,60 @@ cargo run --example decode_ne -- APP.EXE       # header dump and entry disassemb
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```
 
+## Win16 import name and ABI catalog
+
+Win95/98-era NE programs (including MFC 2.0 applications) often import by
+ordinal only, so an ordinal-only import normally prints as `KERNEL_ordinal_15`
+and carries no callee-side ABI facts. Set `ZWORD_WIN16_API` to enable an
+optional catalog that resolves ordinal names and supplies Win16 `__pascal`
+argument bytes:
+
+```bash
+ZWORD_WIN16_API=core zword decompile --entry APP.EXE      # built-in KERNEL/USER/GDI table
+$env:ZWORD_WIN16_API = 'C:\work\win16-catalog.json'; zword decompile --entry APP.EXE
+```
+
+With the catalog active, `KERNEL.15` prints as `GlobalAlloc`, and its 6
+argument bytes bound outgoing argument recovery to 3 two-byte slots. The
+original NE relocation stays visible as `ne_import("KERNEL.15")` in the
+pseudocode provenance. Known Win16 Pascal calls also preserve `CS`, `CS_BASE`,
+`FLAGS` and `DF` instead of being treated as clobbering all tracked state.
+
+The built-in `core` table is a self-contained factual list of public Win16
+`KERNEL`, `USER` and `GDI` ordinal names and argument bytes; no external source
+code is bundled. A JSON catalog extends it by default (`"extends_core": false`
+replaces it) and can describe private modules such as `MFC200.dll` once their
+ordinal assignments are known:
+
+```json
+{
+  "extends_core": true,
+  "modules": {
+    "MFC200.DLL": {
+      "12": { "name": "CWnd::Create", "param_bytes": 12 },
+      "13": {
+        "name": "CString::GetLength",
+        "param_bytes": 2,
+        "preserves": ["cs", "cs_base", "flags", "df", "cx"]
+      },
+      "LoadPrivate": { "param_bytes": 8 }
+    }
+  }
+}
+```
+
+Module names are matched case-insensitively with `.dll`/`.exe`/`.drv` stripped
+(`KRNL386` maps to `KERNEL`). Keys under a module are decimal ordinals or
+exported symbol names. `param_bytes` must be even and at most 255; when omitted,
+only the name is resolved and no ABI facts are asserted. `preserves` lists
+tracked caller state the callee preserves (`cx`, `dx`, `cs`, `cs_base`,
+`flags`, `df`); when omitted alongside `param_bytes`, the Win16 Pascal default
+above applies. Call-site stack evidence always wins: observed pushes or
+`add sp, N` cleanup are never overridden by a conflicting prototype, and the
+catalog is inactive when `ZWORD_WIN16_API` is unset. Decompilation results are
+cached by binary ID and profile, so enabling or editing the catalog for an
+already-analysed binary requires regenerating its stored result.
+
 ## Known limitations
 
 - A sweep of an NE module seeds the exported entry points as candidates

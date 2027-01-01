@@ -68,6 +68,9 @@ pub enum X86_16Basis {
     /// A relocated NE import whose pushed argument bytes have no caller
     /// cleanup: the Win16 `__pascal` callee pops them (`retf N`).
     ImportPascal,
+    /// A Win16 API prototype from the optional import catalog, used where
+    /// call-site stack evidence was insufficient.
+    Win16Api,
     /// The default assumed 16-bit convention, with no cleaner evidence.
     Assumed,
     /// This function's own far or near return, used for its parameter offset.
@@ -98,12 +101,12 @@ pub struct X86_16Call {
 
 /// Bits of [`X86_16Call::preserves`]: tracked caller state a summarized
 /// callee's body never writes.
-const KEEPS_CX: u32 = 1 << 0;
-const KEEPS_DX: u32 = 1 << 1;
-const KEEPS_CS: u32 = 1 << 2;
-const KEEPS_CS_BASE: u32 = 1 << 3;
-const KEEPS_FLAGS: u32 = 1 << 4;
-const KEEPS_DF: u32 = 1 << 5;
+const KEEPS_CX: u32 = crate::win16_api::WIN16_KEEPS_CX;
+const KEEPS_DX: u32 = crate::win16_api::WIN16_KEEPS_DX;
+const KEEPS_CS: u32 = crate::win16_api::WIN16_KEEPS_CS;
+const KEEPS_CS_BASE: u32 = crate::win16_api::WIN16_KEEPS_CS_BASE;
+const KEEPS_FLAGS: u32 = crate::win16_api::WIN16_KEEPS_FLAGS;
+const KEEPS_DF: u32 = crate::win16_api::WIN16_KEEPS_DF;
 const KEEPS_TRACKED: u32 = KEEPS_CX | KEEPS_DX | KEEPS_CS | KEEPS_CS_BASE | KEEPS_FLAGS | KEEPS_DF;
 
 impl X86_16Call {
@@ -1273,6 +1276,7 @@ pub(crate) fn model_calls(
     let summaries = callee_summaries(graph);
     let arguments = callee_arguments(graph);
     let preserves = callee_preserves(graph);
+    let catalog = crate::win16_api::active();
     for (block, lifted) in graph.blocks.iter().zip(blocks.iter_mut()) {
         if block.instructions.len() != lifted.instructions.len() {
             continue;
@@ -1307,11 +1311,26 @@ pub(crate) fn model_calls(
             };
             let far = is_far_call(&decoded);
             let cleanup = caller_cleanup(graph, block, index);
+            let import_api = catalog.as_deref().and_then(|catalog| {
+                let transfer = record.pe_import.as_deref()?;
+                if transfer.target.table != crate::pe_metadata::PeImportTable::NeRelocation
+                    || transfer.target.library.text.is_empty()
+                {
+                    return None;
+                }
+                catalog.lookup_target(&transfer.target)
+            });
             let import_pushed = (schema_version
                 >= crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
                 && is_ne_import_call(record))
             .then(|| pushed_argument_bytes(block, index))
             .unwrap_or(0);
+            // A prototype that contradicts the pushes observed at the call
+            // site must not override them: keep the name, drop the ABI hint.
+            let import_api = import_api.filter(|api| {
+                api.param_bytes
+                    .is_none_or(|bytes| import_pushed == 0 || bytes == import_pushed)
+            });
             let mut callee_pops = match &target {
                 ControlTarget::Direct { address } => summaries
                     .get(address)
@@ -1323,17 +1342,31 @@ pub(crate) fn model_calls(
             // caller pushed argument words and does not clean them up itself,
             // the Win16 `__pascal` callee removes them with `retf N`.
             let mut import_inferred = false;
+            let mut import_api_pops = false;
             if callee_pops == 0 && cleanup.is_none() && import_pushed > 0 {
                 callee_pops = import_pushed;
                 import_inferred = true;
+            }
+            // Call-site evidence wins. When the caller pushes nothing, a
+            // known Win16 API prototype supplies its Pascal argument bytes.
+            if callee_pops == 0
+                && cleanup.is_none()
+                && let Some(bytes) = import_api.and_then(|api| api.param_bytes)
+                && bytes > 0
+            {
+                callee_pops = bytes;
+                import_api_pops = true;
             }
             // Do not count the same cleanup twice: a caller that removes the
             // bytes itself stays under the caller-cleanup assumption.
             if cleanup.is_some_and(|bytes| bytes == callee_pops && callee_pops > 0) {
                 callee_pops = 0;
                 import_inferred = false;
+                import_api_pops = false;
             }
-            let basis = if callee_pops > 0 {
+            let basis = if import_api_pops {
+                X86_16Basis::Win16Api
+            } else if callee_pops > 0 {
                 if import_inferred {
                     X86_16Basis::ImportPascal
                 } else {
@@ -1360,7 +1393,7 @@ pub(crate) fn model_calls(
                         .get(address)
                         .filter(|arguments| arguments.far == far)
                         .map(|arguments| arguments.slots),
-                    _ => None,
+                    _ => import_api.and_then(|api| api.stack_slots()),
                 })
                 .flatten();
             let keeps = (schema_version >= crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION)
@@ -1368,7 +1401,7 @@ pub(crate) fn model_calls(
                     ControlTarget::Direct { address } => {
                         preserves.get(address).copied().unwrap_or(0)
                     }
-                    _ => 0,
+                    _ => import_api.and_then(|api| api.preserves).unwrap_or(0),
                 });
             instruction.effects[position] = Effect::AbiCall {
                 target,

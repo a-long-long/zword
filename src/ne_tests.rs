@@ -3636,3 +3636,141 @@ fn a_recursive_callee_write_summary_terminates() {
         graph.warnings
     );
 }
+
+/// An NE module whose segment 1 calls a relocated far pointer to
+/// `<module>.<ordinal>`, optionally preceded by `pushes`.
+fn win16_catalog_module(module_name: &str, ordinal: u16, pushes: &[u8]) -> Vec<u8> {
+    let mut one = pushes.to_vec();
+    one.extend_from_slice(&[0xff, 0x1e, 0x08, 0x00]); // call far [0x0008]
+    one.push(0xcb); // retf
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(1, 0x08, 1, ordinal)]),
+        ],
+        (1, 0),
+        &[module_name],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn win16_api_catalog_names_and_models_import_calls() {
+    // A private Win16 library (MFC200.dll) with ordinal-only imports.
+    // The catalog covers both the name and the Pascal argument bytes.
+    let catalog = Arc::new(
+        crate::win16_api::Win16ApiCatalog::from_json(
+            r#"{
+              "extends_core": false,
+              "modules": {
+                "MFC200.DLL": {
+                  "7": { "name": "CWnd::Create", "param_bytes": 12 }
+                }
+              }
+            }"#,
+        )
+        .unwrap(),
+    );
+    crate::win16_api::set_active_for_test(Some(catalog));
+
+    // No pushes at the call site: the catalog supplies callee_pops,
+    // stack_slots and the Win16 Pascal preserves set.
+    let file = win16_catalog_module("MFC200", 7, &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::AbiCall { .. }))
+        })
+        .expect("the import call is lifted");
+    assert!(
+        call.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(conv),
+                ..
+            } if conv.far
+                && conv.callee_pops == 12
+                && conv.stack_slots == Some(6)
+                && conv.preserves == Some(crate::win16_api::WIN16_PASCAL_PRESERVES)
+                && conv.basis == crate::ir::X86_16Basis::Win16Api
+        )),
+        "{:?}",
+        call.effects
+    );
+    let listing = decompiled(&graph);
+    assert!(listing.contains("CWnd::Create("), "{listing}");
+    // The original NE relocation stays in the pseudocode provenance.
+    let pseudocode = crate::decompile::render(&ir, &crate::ssa::build_ssa(&ir));
+    let pseudo_text = pseudocode
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(pseudo_text.contains("ne_import(\"MFC200.7\")"), "{pseudo_text}");
+
+    // Two observed pushes contradict the catalog's 12 argument bytes:
+    // the name remains, and call-site evidence decides the stack balance.
+    let pushed = win16_catalog_module("MFC200", 7, &[0x53, 0x50]);
+    let image = open(&pushed).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::AbiCall { .. }))
+        })
+        .expect("the import call is lifted");
+    assert!(
+        call.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(conv),
+                ..
+            } if conv.callee_pops == 4
+                && conv.basis == crate::ir::X86_16Basis::ImportPascal
+                && conv.preserves == Some(0)
+        )),
+        "{:?}",
+        call.effects
+    );
+    assert!(decompiled(&graph).contains("CWnd::Create("));
+}

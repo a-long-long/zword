@@ -3083,14 +3083,24 @@ pub fn import_name(target: &PeImportTarget) -> String {
 }
 
 /// The name an import is printed under: the qualified name of a decorated
-/// C++ import, which `crate::demangle_msvc` reads from the decoration, and
-/// [`import_name`] otherwise. The decorated name stays in the provenance.
+/// C++ import, which `crate::demangle_msvc` reads from the decoration, a
+/// Win16 API name from the optional [`crate::win16_api::Win16ApiCatalog`],
+/// and [`import_name`] otherwise. The original import stays in the
+/// provenance.
 pub fn import_display_name(target: &PeImportTarget) -> String {
     target
         .name
         .as_ref()
         .and_then(|name| crate::demangle_msvc::qualified_name(&name.text))
         .map(|qualified| super::callees::c_identifier(&qualified))
+        .or_else(|| {
+            crate::win16_api::active().and_then(|catalog| {
+                catalog
+                    .lookup_target(target)
+                    .and_then(|api| api.name.as_deref())
+                    .map(super::callees::c_identifier)
+            })
+        })
         .unwrap_or_else(|| import_name(target))
 }
 
