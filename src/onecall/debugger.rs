@@ -1669,8 +1669,13 @@ fn slide(session: &Session<'_>, connection: &mut Connection) -> Slide {
                     .then(|| {
                         let stored = image.read_mapped_bytes(entry, 16).ok()?;
                         let live = connection.client.read_memory(runtime_entry, 16).ok()?;
-                        let common = stored.bytes.len().min(live.len());
-                        (common > 0).then(|| stored.bytes[..common] == live[..common])
+                        Some(entry_window_matches(
+                            &image,
+                            entry,
+                            value,
+                            &stored.bytes,
+                            &live,
+                        ))
                     })
                     .flatten();
                 if connection.client.state == RunState::Stopped {
@@ -1712,6 +1717,48 @@ fn slide(session: &Session<'_>, connection: &mut Connection) -> Slide {
     )
 }
 
+/// Whether the live bytes at the entry point match the stored image at the
+/// static entry `entry` with `slide` applied. For a PE32 image the comparison
+/// accounts for its `HIGHLOW` base relocations: a word listed in the .reloc
+/// directory matches when the live word is the stored word plus the slide.
+fn entry_window_matches(
+    image: &crate::image::Image,
+    entry: u64,
+    slide: i128,
+    stored: &[u8],
+    live: &[u8],
+) -> bool {
+    let common = stored.len().min(live.len());
+    if common == 0 {
+        return false;
+    }
+    if stored[..common] == live[..common] {
+        return true;
+    }
+    let Ok(Some(relocations)) = image.read_pe32_base_relocations(65536) else {
+        return false;
+    };
+    let end = entry.saturating_add(common as u64);
+    let mut covered = vec![false; common];
+    for &slot in &relocations.slots {
+        if slot < entry || slot + 4 > end {
+            continue;
+        }
+        let at = (slot - entry) as usize;
+        let stored_word = i128::from(u32::from_le_bytes(
+            stored[at..at + 4].try_into().expect("4 bytes"),
+        ));
+        let live_word = i128::from(u32::from_le_bytes(
+            live[at..at + 4].try_into().expect("4 bytes"),
+        ));
+        if live_word != (stored_word + slide).rem_euclid(1 << 32) {
+            return false;
+        }
+        covered[at..at + 4].fill(true);
+    }
+    (0..common).all(|index| covered[index] || stored[index] == live[index])
+}
+
 fn load_json(connection: &Connection, slide: &Slide, detail: Detail) -> Value {
     let mut value = json!({
         "slide": slide.value.map(signed_hex),
@@ -1751,9 +1798,10 @@ fn signed_hex(value: i128) -> String {
 /// The decoded text of the instruction bytes (zword's decoder).
 fn decode(arch: Arch, address: u64, bytes: &[u8]) -> Option<(String, usize)> {
     match arch {
-        Arch::X86_64 => {
+        Arch::X86 | Arch::X86_64 => {
             use iced_x86::{Decoder, DecoderOptions, Formatter, MasmFormatter};
-            let mut decoder = Decoder::with_ip(64, bytes, address, DecoderOptions::NONE);
+            let bitness = if arch == Arch::X86 { 32 } else { 64 };
+            let mut decoder = Decoder::with_ip(bitness, bytes, address, DecoderOptions::NONE);
             if !decoder.can_decode() {
                 return None;
             }
@@ -2161,6 +2209,12 @@ pub struct DebugArgs {
     /// qemu-aarch64 -g /tmp/q.sock). Unix hosts only.
     #[arg(long, conflicts_with = "command")]
     pub socket: Option<String>,
+    /// On 64-bit Windows: debug a local Windows program directly with
+    /// zword's built-in Win32 Debug API instead of a debug server. The
+    /// target of this command is the program zword starts; anything after
+    /// -- is passed to the program on its command line.
+    #[arg(long, conflicts_with = "socket")]
+    pub win32: bool,
     /// Actions in order: stop, state, regs[:NAME,...], mem:LOC:LEN,
     /// breakpoints, break:LOC, hbreak:LOC, clear:LOC, hclear:LOC, continue,
     /// step, wait, interrupt, detach, kill. LOC is 0xADDR (run-time),
@@ -2213,16 +2267,25 @@ pub fn parse_slide(text: &str) -> Result<i64> {
 }
 
 impl DebugArgs {
-    /// The open action and the actions after it.
-    pub fn plan(&self) -> Result<(Action, Vec<Action>)> {
-        let endpoint = match (&self.socket, self.command.is_empty()) {
-            (Some(path), true) => Endpoint::Socket(path.clone()),
-            (None, false) => Endpoint::Pipe(self.command.clone()),
-            (Some(_), false) => bail!("give --socket or a command after --, not both"),
-            (None, true) => bail!(
-                "give the debug server: --socket PATH, or a command after -- (for example \
-                 -- gdbserver - ./prog)"
-            ),
+    /// The open action and the actions after it. `program` is the target
+    /// named on the command line (the program `--win32` starts).
+    pub fn plan(&self, program: &str) -> Result<(Action, Vec<Action>)> {
+        let endpoint = if self.win32 {
+            Endpoint::Win32 {
+                program: program.to_owned(),
+                args: self.command.clone(),
+            }
+        } else {
+            match (&self.socket, self.command.is_empty()) {
+                (Some(path), true) => Endpoint::Socket(path.clone()),
+                (None, false) => Endpoint::Pipe(self.command.clone()),
+                (Some(_), false) => bail!("give --socket or a command after --, not both"),
+                (None, true) => bail!(
+                    "give the debug server: --socket PATH, a command after -- (for example \
+                     -- gdbserver - ./prog), or --win32 to start the local program with \
+                     zword's Win32 debugger"
+                ),
+            }
         };
         endpoint.check()?;
         let placement = match (&self.slide, &self.load_address) {
@@ -2251,8 +2314,8 @@ impl DebugArgs {
 /// Run `zword debug`: open, each action, then close (unless an action
 /// closed the connection): kill for a command zword started, detach for a
 /// socket. One JSON answer with a row per action.
-pub fn cli(session: &Session<'_>, args: &DebugArgs, detail: Detail) -> Result<Value> {
-    let (open, actions) = args.plan()?;
+pub fn cli(session: &Session<'_>, args: &DebugArgs, program: &str, detail: Detail) -> Result<Value> {
+    let (open, actions) = args.plan(program)?;
     let options = Options::new(Some(args.timeout_ms), detail)?;
     let registry = Registry::default();
     let mut rows = Vec::new();
@@ -2404,7 +2467,8 @@ pub struct ApproxFrame {
 ///
 /// `plausible_code` decides whether a candidate return address looks like code
 /// of the stored image (moved by the slide); `read` reads the process's stack.
-/// Frame-pointer chaining is tried first (rbp on x86-64, x29 on AArch64), and
+/// Frame-pointer chaining is tried first (ebp on x86, rbp on x86-64, x29 on
+/// AArch64), and
 /// a bounded scan of the stack fills in when the chain is short (frames
 /// omitted by optimized code). This is an approximation, not CFI unwinding.
 pub(crate) fn approximate_stack(
@@ -2425,21 +2489,23 @@ pub(crate) fn approximate_stack(
     if limit == 0 || arch == Arch::Other {
         if arch == Arch::Other {
             partial_reasons.push(
-                "frame chain needs x86-64 or AArch64 registers; only the stop's pc is known"
+                "frame chain needs x86, x86-64 or AArch64 registers; only the stop's pc is known"
                     .to_owned(),
             );
         }
         return (frames, partial_reasons);
     }
-    // On both x86-64 and AArch64 the stack grows downward, so a caller's frame
-    // pointer sits above the callee's. Each frame stores the saved frame pointer
-    // at [fp] and the return address at [fp + 8].
+    // The stack grows downward on x86 and AArch64, so a caller's frame
+    // pointer sits above the callee's. Each frame stores the saved frame
+    // pointer at [fp] and the return address at the next word.
+    let word = if arch == Arch::X86 { 4 } else { 8 };
+    let span = word * 2;
     let mut chain = fp;
     while frames.len() < limit
         && let Some(fp) = chain
     {
-        let bytes = match read(fp, 16) {
-            Ok(bytes) if bytes.len() == 16 => bytes,
+        let bytes = match read(fp, span) {
+            Ok(bytes) if bytes.len() == span => bytes,
             Ok(_) => {
                 partial_reasons.push(format!(
                     "the frame chain stopped at 0x{fp:x}: the saved frame pointer and return \
@@ -2452,8 +2518,8 @@ pub(crate) fn approximate_stack(
                 break;
             }
         };
-        let saved_fp = debugger::le_value(&bytes[..8]);
-        let ret = debugger::le_value(&bytes[8..]);
+        let saved_fp = debugger::le_value(&bytes[..word]);
+        let ret = debugger::le_value(&bytes[word..]);
         if saved_fp <= fp || saved_fp - fp > (1 << 20) || !plausible_code(ret) {
             partial_reasons.push(format!(
                 "the frame chain stopped at 0x{fp:x}: the next frame pointer or return \
@@ -2477,7 +2543,8 @@ pub(crate) fn approximate_stack(
         partial_reasons.push("no stack pointer in the observed registers".to_owned());
         return (frames, partial_reasons);
     };
-    let aligned = (sp + 7) & !7;
+    let align_mask = (word - 1) as u64;
+    let aligned = (sp + align_mask) & !align_mask;
     let mut offset = 0usize;
     let mut scanned = Vec::new();
     while offset < STACK_SCAN_BYTES && frames.len() < limit {
@@ -2495,11 +2562,11 @@ pub(crate) fn approximate_stack(
         }
         offset += length;
     }
-    for slot in (0..scanned.len().saturating_sub(7)).step_by(8) {
+    for slot in (0..scanned.len().saturating_sub(word - 1)).step_by(word) {
         if frames.len() >= limit {
             break;
         }
-        let candidate = debugger::le_value(&scanned[slot..slot + 8]);
+        let candidate = debugger::le_value(&scanned[slot..slot + word]);
         if candidate == pc || frames.iter().any(|frame| frame.pc == candidate) {
             continue;
         }
@@ -2555,6 +2622,7 @@ fn frames_reply(
             .map(debugger::le_value)
     };
     let (fp_name, sp_name) = match arch {
+        Arch::X86 => ("ebp", "esp"),
         Arch::X86_64 => ("rbp", "rsp"),
         Arch::Aarch64 => ("x29", "sp"),
         Arch::Other => ("", ""),
@@ -2597,9 +2665,13 @@ fn frames_reply(
         ),
     };
     if let Some(reason) = slide.reason {
-        partial_reasons.push(format!(
-            "the slide is not known ({reason}); the mapping of each frame is tentative"
-        ));
+        if slide.value.is_some() {
+            partial_reasons.push(format!("slide: {reason}"));
+        } else {
+            partial_reasons.push(format!(
+                "the slide is not known ({reason}); the mapping of each frame is tentative"
+            ));
+        }
     }
     let mut rows = Vec::new();
     for (index, frame) in frames.iter().enumerate() {
@@ -3245,6 +3317,6 @@ mod frame_tests {
             reader(&bytes, 0x1000),
         );
         assert_eq!(frames.len(), 1);
-        assert!(reasons[0].contains("x86-64 or AArch64"));
+        assert!(reasons[0].contains("x86, x86-64 or AArch64"));
     }
 }

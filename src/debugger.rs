@@ -18,6 +18,8 @@ pub mod client;
 pub mod link;
 pub mod rsp;
 pub mod tdesc;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod win32;
 
 #[cfg(test)]
 mod tests;
@@ -246,8 +248,27 @@ impl Connection {
             bail!("this process already holds {MAX_PROCESS_CONNECTIONS} debugger connections");
         }
         let guard = CountGuard(true);
-        let link = Link::connect(&endpoint)?;
-        let (client, stop) = Client::handshake(link, fallback)?;
+        let (client, stop) = match &endpoint {
+            Endpoint::Win32 { program, args } => {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                {
+                    Client::open_win32(program, args, fallback)?
+                }
+                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                {
+                    let _ = (program, args);
+                    bail!(Unsupported(
+                        "the native Win32 debugger needs 64-bit zword on Windows; on other hosts \
+                         use a debug server such as zword-win32-agent or gdbserver"
+                            .to_owned()
+                    ))
+                }
+            }
+            _ => {
+                let link = Link::connect(&endpoint)?;
+                Client::handshake(link, fallback)?
+            }
+        };
         let mut connection = Self {
             binary_id: binary_id.to_owned(),
             endpoint,

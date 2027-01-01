@@ -753,3 +753,8 @@ imports stay `Assumed` and no annotations are added.
   resource-only rather than decompiled or swept. Its resource table is
   summarized by counts and offset, not decoded into individual font
   resources.
+- A 16-bit NE program cannot be debugged live by `zword debug`: the Win32
+  Debug API used by the native Windows backend and the Windows 98/XP agent
+  does not see WIN16 tasks (NTVDM on XP, the 16-bit scheduler on Windows 98).
+  NE analysis stays static, with runtime observations supplied as trace
+  feedback (below); see [win32-debugging.md](win32-debugging.md).

@@ -248,6 +248,11 @@ pub struct Client {
     pub console: Vec<u8>,
     /// Set when the stream ended or a framing error lost synchronization.
     pub lost: Option<String>,
+    /// The native Win32 debugger, when this connection drives a program
+    /// with the Win32 Debug API instead of a GDB RSP server. `link` is
+    /// then an idle pair of in-memory pipes that is never read or written.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    win32: Option<crate::debugger::win32::Win32Debugger>,
 }
 
 fn lost(message: impl Into<String>) -> anyhow::Error {
@@ -279,6 +284,8 @@ impl Client {
             state: RunState::Stopped,
             console: Vec::new(),
             lost: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            win32: None,
         };
         match client.handshake_steps(fallback) {
             Ok(stop) => Ok((client, stop)),
@@ -306,8 +313,7 @@ impl Client {
         }
     }
 
-    fn handshake_steps(&mut self, fallback: Arch) -> Result<Stop> {
-        let client = self;
+    fn handshake_steps(&mut self, fallback: Arch) -> Result<Stop> {        let client = self;
         let deadline = || Instant::now() + HANDSHAKE_TIMEOUT;
         // Some servers expect an initial ack.
         client.link.write_all(b"+")?;
@@ -361,7 +367,40 @@ impl Client {
         Ok(stop)
     }
 
+    /// A client over the native Win32 debugger: it starts `program` with
+    /// `CreateProcess(DEBUG_ONLY_THIS_PROCESS)` and returns the first stop
+    /// (the system's breakpoint at the program's entry, or an exit).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn open_win32(program: &str, args: &[String], fallback: Arch) -> Result<(Self, Stop)> {
+        let (debugger, stop) =
+            crate::debugger::win32::Win32Debugger::launch(program, args, fallback)?;
+        let layout = debugger.layout().clone();
+        let client = Self {
+            link: Link::from_parts(std::io::empty(), std::io::sink())?,
+            framer: Framer::default(),
+            events: Default::default(),
+            ack: false,
+            features: Features::default(),
+            vcont: Vec::new(),
+            general_thread: None,
+            layout,
+            state: if stop.ended() {
+                RunState::Exited
+            } else {
+                RunState::Stopped
+            },
+            console: Vec::new(),
+            lost: None,
+            win32: Some(debugger),
+        };
+        Ok((client, stop))
+    }
+
     pub fn ack_mode(&self) -> bool {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.win32.is_some() {
+            return false;
+        }
         self.ack
     }
 
@@ -618,6 +657,10 @@ impl Client {
     /// Every register of the layout the `g` reply covers, as little-endian
     /// bytes (`None` for a register the server marks unavailable).
     pub fn read_registers(&mut self) -> Result<Vec<(usize, Option<Vec<u8>>)>> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            return win32.read_registers();
+        }
         let reply = self.request(b"g", Instant::now() + REQUEST_TIMEOUT)?;
         if let Some(error) = rsp::error_reply(&reply) {
             bail!("reading registers failed: the server answered {error}");
@@ -664,6 +707,10 @@ impl Client {
 
     /// One register by number (`p`), for registers past the `g` reply.
     pub fn read_register(&mut self, regnum: u32) -> Result<Option<Vec<u8>>> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            return win32.read_register(regnum);
+        }
         let reply = self.request(
             format!("p{regnum:x}").as_bytes(),
             Instant::now() + REQUEST_TIMEOUT,
@@ -688,6 +735,10 @@ impl Client {
             length <= MAX_MEMORY_READ,
             "at most {MAX_MEMORY_READ} bytes per read"
         );
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            return win32.read_memory(address, length);
+        }
         let chunk = self.features.packet_size.map_or(MEMORY_CHUNK, |size| {
             (size.saturating_sub(16) / 2).clamp(16, MEMORY_CHUNK)
         });
@@ -726,6 +777,10 @@ impl Client {
 
     /// Insert (`Z`) or remove (`z`) a breakpoint: type 0 software, 1 hardware.
     pub fn breakpoint(&mut self, insert: bool, hardware: bool, address: u64) -> Result<()> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            return win32.breakpoint(insert, hardware, address);
+        }
         let kind = self.layout.arch.breakpoint_kind();
         let packet = format!(
             "{}{},{address:x},{kind:x}",
@@ -751,6 +806,13 @@ impl Client {
             self.state
         );
         self.console.clear();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            win32.resume(step, signal)?;
+            self.state = RunState::Running;
+            self.general_thread = None;
+            return Ok(());
+        }
         let has = |action: &str| self.vcont.iter().any(|listed| listed == action);
         let packet = match (step, signal) {
             (false, None) => "c".to_owned(),
@@ -775,6 +837,14 @@ impl Client {
             "the target is not stopped (it is {:?})",
             self.state
         );
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            self.console.clear();
+            win32.step_thread(thread, signal)?;
+            self.state = RunState::Running;
+            self.general_thread = None;
+            return Ok(());
+        }
         let has = |action: &str| self.vcont.iter().any(|listed| listed == action);
         let packet = match signal {
             None if has("s") => format!("vCont;s:{thread}"),
@@ -797,6 +867,10 @@ impl Client {
     /// The threads of the process (`qfThreadInfo` / `qsThreadInfo`), at
     /// most [`MAX_THREADS`]. `None` when the server does not list threads.
     pub fn threads(&mut self) -> Result<Option<Vec<String>>> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            return win32.threads();
+        }
         let mut threads = Vec::new();
         let mut packet: &[u8] = b"qfThreadInfo";
         for _ in 0..MAX_THREAD_PAGES {
@@ -831,6 +905,12 @@ impl Client {
     /// Make `thread` the one register reads and writes apply to (`Hg`).
     pub fn select_thread(&mut self, thread: &str) -> Result<()> {
         ensure!(valid_thread_id(thread), "invalid thread id {thread:?}");
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            win32.select_thread(thread)?;
+            self.general_thread = Some(thread.to_owned());
+            return Ok(());
+        }
         if self.general_thread.as_deref() == Some(thread) {
             return Ok(());
         }
@@ -842,6 +922,10 @@ impl Client {
     /// Insert or remove a watchpoint: kind 2 write, 3 read, 4 access.
     pub fn watchpoint(&mut self, insert: bool, kind: u8, address: u64, length: u64) -> Result<()> {
         ensure!((2..=4).contains(&kind), "watchpoint kind 2, 3 or 4");
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            return win32.watchpoint(insert, kind, address, length);
+        }
         let packet = format!(
             "{}{kind},{address:x},{length:x}",
             if insert { 'Z' } else { 'z' }
@@ -868,6 +952,10 @@ impl Client {
             address.checked_add(bytes.len() as u64).is_some(),
             "the write wraps the address space"
         );
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            return win32.write_memory(address, bytes);
+        }
         for (index, chunk) in bytes.chunks(MEMORY_CHUNK).enumerate() {
             let at = address + (index * MEMORY_CHUNK) as u64;
             let packet = format!("M{at:x},{:x}:{}", chunk.len(), rsp::to_hex(chunk));
@@ -879,6 +967,10 @@ impl Client {
     /// Write one register of the selected thread: `P`, or where the server
     /// lacks it, the whole register file through `g` and `G`.
     pub fn write_register(&mut self, index: usize, bytes: &[u8]) -> Result<()> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            return win32.write_register(index, bytes);
+        }
         let register = self
             .layout
             .registers
@@ -919,6 +1011,20 @@ impl Client {
     /// when the target is still running at the deadline.
     pub fn wait_stop(&mut self, deadline: Instant) -> Result<Option<Stop>> {
         ensure!(self.state == RunState::Running, "the target is not running");
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            let stop = win32.wait_stop(deadline)?;
+            if let Some(stop) = &stop {
+                let console = win32.take_console();
+                self.console.extend_from_slice(&console);
+                self.state = if stop.ended() {
+                    RunState::Exited
+                } else {
+                    RunState::Stopped
+                };
+            }
+            return Ok(stop);
+        }
         let mut skipped_bytes = 0;
         for _ in 0..MAX_INTERLEAVED {
             let reply = match self.receive(deadline) {
@@ -959,12 +1065,20 @@ impl Client {
     pub fn interrupt(&mut self) -> Result<()> {
         ensure!(self.state == RunState::Running, "the target is not running");
         self.check_usable()?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            return win32.interrupt();
+        }
         self.link.write_all(&[0x03])
     }
 
     /// The load facts: auxv, the svr4 library list and qOffsets, each when
     /// the server offers it.
     pub fn load_facts(&mut self) -> LoadFacts {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_ref() {
+            return win32.load_facts();
+        }
         let mut facts = LoadFacts::default();
         if self.state != RunState::Stopped {
             facts.notes.push("the target is not stopped".to_owned());
@@ -974,9 +1088,21 @@ impl Client {
         if self.features.has("qXfer:auxv:read") {
             match self.xfer("auxv", "", deadline()) {
                 Ok(auxv) => {
-                    for pair in auxv.chunks_exact(16) {
-                        let key = u64::from_le_bytes(pair[..8].try_into().expect("8 bytes"));
-                        let value = u64::from_le_bytes(pair[8..].try_into().expect("8 bytes"));
+                    // GDB sends auxv entries as two target words: 8 bytes on a
+                    // 32-bit target, 16 on a 64-bit one.
+                    let word = if self.layout.arch == Arch::X86 { 4 } else { 8 };
+                    for pair in auxv.chunks_exact(word * 2) {
+                        let (key, value) = if word == 4 {
+                            (
+                                u64::from(u32::from_le_bytes(pair[..4].try_into().expect("4 bytes"))),
+                                u64::from(u32::from_le_bytes(pair[4..8].try_into().expect("4 bytes"))),
+                            )
+                        } else {
+                            (
+                                u64::from_le_bytes(pair[..8].try_into().expect("8 bytes")),
+                                u64::from_le_bytes(pair[8..16].try_into().expect("8 bytes")),
+                            )
+                        };
                         match key {
                             3 => facts.auxv_phdr = Some(value),
                             5 => facts.auxv_phnum = Some(value),
@@ -1023,6 +1149,12 @@ impl Client {
 
     /// Detach (`D`) or kill (`k`), then close the transport.
     pub fn close(&mut self, kill: bool) -> Result<()> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_mut() {
+            let result = win32.close(kill);
+            self.lost = Some("closed".to_owned());
+            return result;
+        }
         let result = if self.lost.is_some() || self.link.is_closed() {
             Ok(())
         } else {
@@ -1047,6 +1179,10 @@ impl Client {
     }
 
     pub fn diagnostics(&mut self) -> serde_json::Value {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(win32) = self.win32.as_ref() {
+            return win32.diagnostics();
+        }
         self.link.diagnostics()
     }
 }

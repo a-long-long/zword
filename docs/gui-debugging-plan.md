@@ -21,7 +21,7 @@
   - `debug_write`：`what` = `memory` / `register`（保留 `caller_change` 与 `observed.before/after` 的区分）。
   - `debug_close`：`kill` 显式指定；默认对 profile 启动的进程 kill，对 socket 连接 detach。
 - **安全约束（必须保持）**：`debug_*` 默认关闭，需 `zword-mcp --enable-debugger`；客户端只能选 `--debug-profile NAME=["/abs/program", ...]` 配置好的命令或 `--debug-socket-dir` 下的 socket 文件名，不能传任意命令行或路径；命令使用绝对程序路径、无 shell、最小环境。GUI 必须沿用这一模型，不能让用户输入直接拼进命令行。
-- **命令行**：`zword debug <target> --socket PATH` 或 `zword debug <target> -- gdbserver - ./prog`；`--do` 支持 `break:`、`hbreak:`、`clear:`、`continue`、`step`、`wait`、`interrupt`、`regs`、`mem:`、`wmem:`、`wreg:`、`stop`、`detach`、`kill` 等。
+- **命令行**：`zword debug <target> --socket PATH`、`zword debug <target> -- gdbserver - ./prog`，或 64 位 Windows 上 `zword debug APP.EXE --win32`（内置 Win32 Debug API 后端，见 `docs/win32-debugging.md`）；`--do` 支持 `break:`、`hbreak:`、`clear:`、`continue`、`step`、`wait`、`interrupt`、`regs`、`mem:`、`wmem:`、`wreg:`、`stop`、`detach`、`kill` 等。
 - **函数级模拟器**（`src/emulate.rs`，MCP `emulate_function` / `emulate_until`，CLI `zword emulate` / `zword emulate-until`）：按内部 IR 解释执行单个函数，支持 `("pe", x86_64)`、`("elf"|"macho", x86_64)`、`("elf"|"macho"|"pe", aarch64)`；可传参数、限制指令数/深度/内存/时间，返回停止原因、返回寄存器、调用记录、写入内存、assumptions 与 partial reasons。与实时调试互补，但不支持 16 位 NE。
 
 ## 缺口
@@ -30,7 +30,7 @@
 2. **没有调试界面**：无 Debug 面板、断点列表、寄存器/内存视图、线程与输出视图，也没有快捷键与命令。
 3. **引擎启动参数不完整**：`gui/src/mcp/client.rs` 的 `ServerConfig::args()` 目前只传 `--store`、`--import-root`、`--jobs`；`gui/src/model.rs` 的 `Settings` 没有调试开关、profile 列表或 socket 目录字段。
 4. **PC 与静态视图未联动**：停靠回答已包含 `mapping`（slide、静态地址、函数、伪代码行、`stored_bytes_match`），但没有驱动伪代码/反汇编高亮、跳转与选中。
-5. **Windows 本地调试后端缺失**：引擎依赖外部 GDB RSP 服务器（`gdbserver`、`lldb-server gdbserver`、QEMU gdbstub）。Windows 上需要用户提供带 GDB RSP 的可执行程序（例如 LLDB 的 `lldb-server.exe gdbserver` 或 MSYS2 的 `gdbserver`），通过 stdio 管道配置为 debug profile；Unix socket 仅 Unix 主机可用。引擎自身不直接使用 Win32 Debug API 或 Linux ptrace。
+5. **Windows 本地调试后端（已部分补齐）**：此前引擎只依赖外部 GDB RSP 服务器（`gdbserver`、`lldb-server gdbserver`、QEMU gdbstub）。现已在引擎中加入 CLI 直连的原生 Win32 调试后端（`src/debugger/win32.rs`，`zword debug APP.EXE --win32`，64 位 Windows 宿主，调试 x86 WOW64 与 x86-64 PE，不依赖外部服务器；MCP 与 GUI 仍只走 profile/socket），并为 Windows 98/XP 提供 `legacy/zword-win32-agent`（freestanding GDB RSP 代理）；Linux ptrace 后端仍未实现。
 
 ## 分期实施计划
 
@@ -68,7 +68,7 @@
 
 ### 第 3 期：可选后端与模拟执行视图
 
-- **原生调试后端**（可选，独立 crate/模块）：Windows 用 Win32 Debug API（`DebugActiveProcess`、`WaitForDebugEvent`、`GetThreadContext`/`SetThreadContext`、`ReadProcessMemory`/`WriteProcessMemory`、硬件断点），Linux 用 ptrace；统一抽象成现有 `debugger::client` 的操作接口，从而不依赖外部 gdbserver。工作量大，需按平台分别测试与安全评审。
+- **原生调试后端**（可选，独立 crate/模块）：Windows 用 Win32 Debug API（`DebugActiveProcess`、`WaitForDebugEvent`、`GetThreadContext`/`SetThreadContext`、`ReadProcessMemory`/`WriteProcessMemory`、硬件断点），Linux 用 ptrace；统一抽象成现有 `debugger::client` 的操作接口，从而不依赖外部 gdbserver。工作量大，需按平台分别测试与安全评审。（Windows 部分已在引擎以 `debugger::win32` 落地并通过 CLI 验证，尚未接入 MCP 与 GUI；Linux ptrace 仍待做。）
 - **模拟执行视图**：把 `emulate_function` / `emulate_until` 接到 GUI，在伪代码视图上逐步展示寄存器、内存写入和停止原因；适用于无法原生调试的目标（但当前模拟器不支持 NE，NE 支持需另评估）。
 - **16 位 NE 动态分析**：没有现实的原生调试通道（需 NTVDM/DOSBox/OTVDM 之类环境），不建议用 GDB RSP；如需要，只能走提升 IR 的模拟执行路线，并与 NE 语义覆盖度绑定。
 
@@ -149,4 +149,10 @@
 - **调用栈近似（第 2 期收尾）**：引擎 `debug_read what=frames`（`src/onecall/debugger.rs::frames_reply` / `approximate_stack`），参数 `thread`、`limit`（默认 16，上限 64）。顶帧取停靠线程的 pc；其后优先沿帧指针链（x86-64 `rbp`、AArch64 `x29`）读 `[fp]` 保存的旧 fp 与 `[fp+8]` 返回地址，并校验 fp 递增且返回地址落在映像可执行段；帧链不足 2 帧时在 `sp` 起的 4096 字节栈窗口内按 8 字节对齐扫描形似返回地址的值（标为 `stack_scan`）。每帧给出观测的 `pc`、`via`（`stop`/`frame_chain`/`stack_scan`）、`frame_address`（栈槽或下一帧 fp）与推断的 `mapping`（经 slide 映射到函数/伪代码行）；`status` 为 `partial` 时 `partial_reasons` 说明帧链中断、slide 未知或栈扫描启发式等限制。明确只是近似，不是 CFI 展开。GUI 在 Debug 面板新增“Call stack”区（`DebugSession::frames`），每帧带 `Go` 按钮经 `DebugAction::FollowFrame` 跳转映射位置；Open/Run 停靠与 Refresh 时会请求 `frames`，新停止/关闭时清空。单元测试覆盖引擎帧链、栈扫描回退、limit/非支持架构，以及 GUI 的 MCP 解析、worker 请求/回复与会话状态。
 - **模拟执行视图（第 3 期）**：GUI 新增 `gui/src/mcp/emulate.rs`（`emulate_function` / `emulate_until` 请求构造与报告解析）、`DebugRequest::Emulate` / `DebugReply::Emulate`，并在 Debug 面板底部加入“Simulation”折叠区：输入函数名或地址、参数、可选 Until 地址/Hit/Show（`ADDR:LEN`、`arg:N:LEN` 等原样传给引擎），Run 调 `emulate_function`，Run to 调 `emulate_until`；报告展示停止原因与地址、指令数、返回值（十六进制/十进制与可打印文本）、`partial_reasons`/`message`，以及 Calls（含跳转按钮）、Memory written（地址/长度/区域/字节/文本）与 Registers 折叠表。模拟执行在引擎内完成，不依赖调试连接，因此无需打开连接即可运行；所有结果按推断色显示（模拟结果是模型推断，不是进程观测）。
 - **验证范围**：以上改动在 Linux aarch64 环境下通过 `cargo test --manifest-path gui/Cargo.toml --lib`（1000 项，含新增测试）、引擎 `cargo test --lib onecall::debugger::frame_tests` 与 `cargo clippy --all-targets --locked`；未在本机运行真实 gdbserver/QEMU 窗口验证（第 1 期待办的 Unix 侧验证仍未闭环，Windows 侧的 gdbserver 窗口验证记录见上）。
-- **原生调试后端（第 3 期可选）**：仍未实现。该项需分别实现并平台测试 Win32 Debug API（`DebugActiveProcess`/`WaitForDebugEvent`/`GetThreadContext`/硬件断点）与 Linux `ptrace`，并抽象到 `debugger::client` 的操作接口、通过安全评审；当前环境无法验证 Windows 侧，且工作量大，留待后续单独推进。
+- **原生调试后端（第 3 期可选）**：Windows 部分已实现（见下方“Win32 调试后端与 Win98/XP 代理备注”）；Linux `ptrace` 仍未实现。CLI 直连可用，MCP 与 GUI 尚未接入。
+
+## Win32 调试后端与 Win98/XP 代理备注（2026-12-28）
+
+- **原生 Win32 后端**：`src/debugger/win32.rs`（仅 `windows` + `x86_64` 编译，`unsafe` 收敛在该模块）实现 `Endpoint::Win32`，`Client` 按方法分派；`zword debug APP.EXE --win32`（`--` 之后为被测程序参数，不与 `--socket` 同用；MCP 不暴露）。启动用 `CreateProcessW(DEBUG_ONLY_THIS_PROCESS)`，越过系统/加载器断点（含 32 位目标的 `STATUS_WX86_BREAKPOINT`）后停在映像入口点（从映射后的 PE 头读 `AddressOfEntryPoint`，经 `auxv_entry` 报告入口，使 ASLR 下 slide 与入口字节比对正确）；32 位目标用 `WOW64_CONTEXT`/`Wow64GetThreadContext`，64 位目标用 `CONTEXT`（16 字节对齐存储）；支持软件断点（`int 3`）、硬件断点与观察点（`DR0`-`DR3`/`DR7`）、寄存器/内存读写、`step`/`interrupt`（`DebugBreakProcess`）/`detach`（`DebugActiveProcessStop`）/`kill`、`OutputDebugString` 控制台输出；`ZWORD_WIN32_TRACE=1` 在 stderr 打印调试事件。
+- **Win98/XP 代理**：`legacy/zword-win32-agent/`（`agent.c`、`build.ps1`、`test/target.c`、`test/spin.c`、`test/rsp_probe.py`、README），32 位无 CRT，只导入 Win98/XP 已有的 KERNEL32 函数；经既有 GDB RSP 客户端驱动，auxv 按 32 位一对（8 字节）上报 `AT_ENTRY`（`client.rs::load_facts` 同步按 `Arch::X86` 解析）；PE 重定位的入口字节比对在 `onecall::debugger::entry_window_matches` 中容许 `IMAGE_REL_BASED_HIGHLOW` 槽位。限制：无法调试 NTVDM/WIN98 下的 WIN16/NE 任务；无 watchpoint 与 `vCont`；仅主线程步进。
+- **验证**：本机 Windows 11 上以 `target.exe`、`target64.exe`、`spin.exe`、`spin64.exe` 及 `ping.exe` 做端到端验证：初始停在入口、`break:s0x...`/`hbreak:`/`watch:` 命中、`step`、`regs`/`wreg`/`mem`/`wmem`、`frames`、`interrupt`、`detach`（进程存活）、默认 `kill` 与退出码；`cargo test --lib debugger::` 与 `debugger::win32::tests`（含启动测试程序并校验入口、断点与观察点设置）通过。Windows 98/XP 实机未运行（代理为静态构建并做协议冒烟）。详见 `docs/win32-debugging.md`。

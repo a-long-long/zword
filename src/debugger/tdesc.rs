@@ -1,6 +1,6 @@
 //! Register layouts: read from the server's target description
 //! (`qXfer:features:read:target.xml`, with its `xi:include` files), or a
-//! built-in default for x86-64 and AArch64 when the server offers none. The
+//! built-in default for x86, x86-64 and AArch64 when the server offers none. The
 //! XML is untrusted: total bytes, include depth and count, register count
 //! and width are bounded.
 
@@ -19,6 +19,8 @@ const MAX_REGNUM: u32 = 4096;
 /// The architectures zword maps stops for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
+    /// 32-bit x86 (i386), the layout of Win32 processes and XP-era images.
+    X86,
     X86_64,
     Aarch64,
     Other,
@@ -29,6 +31,7 @@ impl Arch {
     pub fn from_tdesc(text: &str) -> Self {
         match text.trim() {
             "i386:x86-64" | "x86-64" | "x86_64" | "i386:x86-64:intel" => Self::X86_64,
+            "i386" | "i386:intel" | "i386:x86" | "i386:x86-32" | "i686" | "x86" => Self::X86,
             name if name.starts_with("aarch64") => Self::Aarch64,
             _ => Self::Other,
         }
@@ -38,6 +41,7 @@ impl Arch {
     pub fn from_image(name: &str) -> Self {
         match name {
             "x86_64" | "x86-64" | "amd64" => Self::X86_64,
+            "i386" | "i486" | "i586" | "i686" | "x86" => Self::X86,
             "aarch64" | "arm64" => Self::Aarch64,
             _ => Self::Other,
         }
@@ -45,6 +49,7 @@ impl Arch {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::X86 => "x86",
             Self::X86_64 => "x86_64",
             Self::Aarch64 => "aarch64",
             Self::Other => "other",
@@ -54,6 +59,7 @@ impl Arch {
     /// The program counter's register name.
     pub fn pc(self) -> &'static str {
         match self {
+            Self::X86 => "eip",
             Self::X86_64 => "rip",
             Self::Aarch64 | Self::Other => "pc",
         }
@@ -62,7 +68,7 @@ impl Arch {
     /// The software breakpoint `kind` of a Z0/Z1 packet.
     pub fn breakpoint_kind(self) -> u32 {
         match self {
-            Self::X86_64 => 1,
+            Self::X86 | Self::X86_64 => 1,
             Self::Aarch64 | Self::Other => 4,
         }
     }
@@ -70,7 +76,7 @@ impl Arch {
     /// Most bytes one instruction takes.
     pub fn max_instruction(self) -> usize {
         match self {
-            Self::X86_64 => 15,
+            Self::X86 | Self::X86_64 => 15,
             Self::Aarch64 | Self::Other => 4,
         }
     }
@@ -127,6 +133,16 @@ impl Layout {
             });
         };
         match arch {
+            Arch::X86 => {
+                for name in [
+                    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "eip", "eflags",
+                ] {
+                    push(name, 32, true);
+                }
+                for name in ["cs", "ss", "ds", "es", "fs", "gs"] {
+                    push(name, 32, false);
+                }
+            }
             Arch::X86_64 => {
                 for name in [
                     "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10",
@@ -196,12 +212,16 @@ fn general_names(arch: Arch) -> &'static [&'static str] {
         "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12",
         "r13", "r14", "r15", "rip", "eflags", "rflags", "fs_base", "gs_base",
     ];
+    const X86_32: &[&str] = &[
+        "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "eip", "eflags",
+    ];
     const A64: &[&str] = &[
         "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
         "x14", "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26",
         "x27", "x28", "x29", "x30", "sp", "pc", "cpsr",
     ];
     match arch {
+        Arch::X86 => X86_32,
         Arch::X86_64 => X86,
         Arch::Aarch64 => A64,
         Arch::Other => &[],
@@ -450,8 +470,34 @@ mod tests {
     fn builtin_layouts() {
         let x86 = Layout::builtin(Arch::X86_64).unwrap();
         assert_eq!(x86.by_name("rip").unwrap().regnum, 16);
+        let i386 = Layout::builtin(Arch::X86).unwrap();
+        assert_eq!(i386.by_name("eip").unwrap().regnum, 8);
+        assert_eq!(i386.by_name("gs").unwrap().regnum, 15);
+        assert_eq!(i386.by_name("gs").unwrap().bits, 32);
+        assert!(i386.by_name("eip").unwrap().general);
+        assert!(!i386.by_name("gs").unwrap().general);
         let a64 = Layout::builtin(Arch::Aarch64).unwrap();
         assert_eq!(a64.by_name("pc").unwrap().regnum, 32);
         assert!(Layout::builtin(Arch::Other).is_none());
+    }
+
+    #[test]
+    fn i386_descriptions_and_image_names_map_to_x86() {
+        assert_eq!(Arch::from_tdesc("i386"), Arch::X86);
+        assert_eq!(Arch::from_tdesc("i386:intel"), Arch::X86);
+        assert_eq!(Arch::from_tdesc("i386:x86-64"), Arch::X86_64);
+        assert_eq!(Arch::from_image("i386"), Arch::X86);
+        assert_eq!(Arch::from_image("x86_16"), Arch::Other);
+        assert_eq!(Arch::X86.name(), "x86");
+        assert_eq!(Arch::X86.pc(), "eip");
+        assert_eq!(Arch::X86.breakpoint_kind(), 1);
+        let mut none = |_: &str| -> Result<Vec<u8>> { bail!("no includes") };
+        let xml = r#"<target><architecture>i386</architecture><feature>
+            <reg name="eax" bitsize="32" regnum="0"/>
+            <reg name="eip" bitsize="32" regnum="8"/>
+            </feature></target>"#;
+        let layout = Layout::from_target_xml(xml.as_bytes(), Arch::Other, &mut none).unwrap();
+        assert_eq!(layout.arch, Arch::X86);
+        assert!(layout.by_name("eip").unwrap().general);
     }
 }

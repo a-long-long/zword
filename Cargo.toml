@@ -37,7 +37,8 @@ bench-switches = []
 # library does not cover (secret: volatile writes that clear key material):
 # - on a module declaration in lib.rs, which covers every submodule too:
 #   capsule, patch, source_index, store;
-# - at the top of a module: capsule::unnamed, isolation::cgroup,
+# - at the top of a module: capsule::unnamed, debugger::win32 (Win32 Debug
+#   API), isolation::cgroup,
 #   isolation::os_limits (Job Objects, setrlimit, proc_pid_rusage),
 #   macos_path_trust, patch::write, secret, store::import_paths,
 #   store::trust, and the inline modules windows_path_trust::windows_profile
@@ -135,7 +136,7 @@ nix = { version = "0.32", default-features = false, features = ["dir", "resource
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_NetManagement", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_NetManagement", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 # Distribution builds: `cargo build --profile dist`. Binaries land in
 # target/dist/. Panics stay `unwind`: sweeps isolate a panicking function and

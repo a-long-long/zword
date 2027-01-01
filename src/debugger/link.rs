@@ -67,6 +67,13 @@ pub enum Endpoint {
     Profile { name: String, argv: Vec<String> },
     /// Connect to this Unix-domain socket path.
     Socket(String),
+    /// Debug this program with the Win32 Debug API in this zword process
+    /// (Windows, 64-bit host). The program starts under
+    /// `CreateProcess(DEBUG_ONLY_THIS_PROCESS)`; the command line's form.
+    Win32 {
+        program: String,
+        args: Vec<String>,
+    },
 }
 
 impl Endpoint {
@@ -74,6 +81,7 @@ impl Endpoint {
         match self {
             Self::Pipe(_) | Self::Profile { .. } => "pipe",
             Self::Socket(_) => "socket",
+            Self::Win32 { .. } => "win32",
         }
     }
 
@@ -85,6 +93,11 @@ impl Endpoint {
                 serde_json::json!({"transport": "pipe", "profile": name})
             }
             Self::Socket(path) => serde_json::json!({"transport": "socket", "path": path}),
+            Self::Win32 { program, args } => serde_json::json!({
+                "transport": "win32",
+                "program": program,
+                "args": args,
+            }),
         }
     }
 
@@ -125,6 +138,24 @@ impl Endpoint {
                     !path.contains("://") && !looks_like_host_port(path),
                     "socket takes a Unix-domain socket path; zword makes no network connections"
                 );
+            }
+            Self::Win32 { program, args } => {
+                ensure!(
+                    !program.is_empty()
+                        && program.len() <= MAX_COMMAND_ARG_BYTES
+                        && !program.contains('\0'),
+                    "the program must be 1 to {MAX_COMMAND_ARG_BYTES} bytes without NUL"
+                );
+                ensure!(
+                    args.len() <= MAX_COMMAND_ARGS,
+                    "the program has more than {MAX_COMMAND_ARGS} arguments"
+                );
+                for arg in args {
+                    ensure!(
+                        arg.len() <= MAX_COMMAND_ARG_BYTES && !arg.contains('\0'),
+                        "a program argument is longer than {MAX_COMMAND_ARG_BYTES} bytes or holds NUL"
+                    );
+                }
             }
         }
         Ok(())
@@ -181,6 +212,11 @@ impl Link {
             Endpoint::Pipe(argv) => Self::pipe(argv, false),
             Endpoint::Profile { argv, .. } => Self::pipe(argv, true),
             Endpoint::Socket(path) => Self::socket(path),
+            Endpoint::Win32 { .. } => bail!(Unsupported(
+                "the Win32 endpoint starts the program directly in zword, not a debug server \
+                 command"
+                    .to_owned()
+            )),
         }
     }
 

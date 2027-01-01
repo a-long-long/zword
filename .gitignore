@@ -5,6 +5,7 @@
 logs/
 __pycache__/
 *.py[cod]
+/legacy/zword-win32-agent/build/
 /benchmarks/**/bin/
 /benchmarks/**/obj/
 /result

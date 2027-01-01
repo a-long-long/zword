@@ -2460,6 +2460,9 @@ enum Command {
     /// order (breakpoints, continue, step, registers, memory), and report
     /// each stop with zword's function and pseudocode line at the pc. zword
     /// makes no network connection and does not start the program itself.
+    /// On 64-bit Windows, --win32 starts the local program (the target)
+    /// directly through zword's built-in Win32 Debug API instead of a
+    /// debug server; anything after -- is the program's command line.
     Debug {
         #[command(flatten)]
         target: OneCallTarget,
@@ -5290,7 +5293,7 @@ fn run(command: Command) -> Result<()> {
             debug,
         } => {
             let detail = detail.detail()?;
-            target.run(|session| onecall::debugger::cli(session, &debug, detail))?
+            target.run(|session| onecall::debugger::cli(session, &debug, &target.target, detail))?
         }
         Command::Assemble { target, args } => {
             if matches!(
