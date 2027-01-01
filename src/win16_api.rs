@@ -12,8 +12,14 @@
 //! The catalog is inactive by default; existing NE analyses are unchanged.
 //! Set `ZWORD_WIN16_API=core` to enable the built-in core table, or
 //! `ZWORD_WIN16_API=/path/to/catalog.json` to load a custom catalog (which
-//! extends the core table unless `"extends_core": false`). See
-//! `docs/ne-16bit.md` for the catalog format.
+//! extends the core table unless `"extends_core": false`). With the catalog
+//! active, ordinal-only imports are also resolved against the export tables
+//! of neighboring NE modules beside the analyzed image (or in the directories
+//! named by `ZWORD_WIN16_MODULES`), so an `MFC200.7` call can take its name
+//! and its Pascal argument bytes from `MFC200.DLL` itself. Each exported
+//! entry's code is summarized statically: consistent far returns give its
+//! pop bytes, and the callee-write scan gives the caller state it preserves.
+//! See `docs/ne-16bit.md` for details.
 //!
 //! Under the Win16 `__pascal` convention the callee pops its own argument
 //! bytes and preserves `CS`, `CS_BASE`, `FLAGS` and `DF`; `CX` and `DX` are
@@ -23,9 +29,12 @@
 //! contradicts an observed `add sp, N` or `retf N`.
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::pe_metadata::{PeImportTable, PeImportTarget};
 
@@ -43,6 +52,10 @@ pub(crate) const WIN16_PASCAL_PRESERVES: u32 = WIN16_KEEPS_CS
     | WIN16_KEEPS_DF;
 
 const MAX_PARAM_BYTES: u16 = 255;
+const MAX_SIBLING_BYTES: u64 = 16 << 20;
+const MAX_SEARCH_DIRS: usize = 16;
+const MAX_DIR_ENTRIES: usize = 1024;
+const MAX_SIBLING_ABI_EXPORTS: usize = 512;
 
 /// What the catalog knows about one Win16 import.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,15 +66,24 @@ pub struct Win16Api {
     pub param_bytes: Option<u16>,
     /// Tracked caller state preserved by the callee, when known.
     pub preserves: Option<u32>,
+    /// Optional provenance of a trace-derived fact, serialized in a JSON
+    /// catalog and ignored by the static analyzer.
+    pub evidence: Option<Value>,
 }
 
 impl Win16Api {
-    fn from_name(name: &str, param_bytes: Option<u16>, preserves: Option<u32>) -> Self {
+    fn from_parts(
+        name: Option<&str>,
+        param_bytes: Option<u16>,
+        preserves: Option<u32>,
+        evidence: Option<Value>,
+    ) -> Self {
         let preserves = preserves.or_else(|| param_bytes.map(|_| WIN16_PASCAL_PRESERVES));
         Self {
-            name: Some(name.to_owned()),
+            name: name.map(str::to_owned),
             param_bytes,
             preserves,
+            evidence,
         }
     }
 
@@ -84,22 +106,220 @@ pub struct Win16ApiCatalog {
 }
 
 static ACTIVE: OnceLock<Option<Arc<Win16ApiCatalog>>> = OnceLock::new();
-static TEST_OVERRIDE: Mutex<Option<Option<Arc<Win16ApiCatalog>>>> = Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    static TEST_OVERRIDE: std::cell::RefCell<Option<Option<Arc<Win16ApiCatalog>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+static IMAGE_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static SIBLING_EXPORTS: Mutex<BTreeMap<String, Option<Arc<Win16ApiCatalog>>>> =
+    Mutex::new(BTreeMap::new());
+/// Catalog facts read automatically from `*.ne-trace.json` sidecars next to
+/// an analyzed NE module. These are the weakest layer: configured JSON and
+/// neighboring module exports win field by field.
+static AUTO_TRACE: Mutex<Option<Arc<Win16ApiCatalog>>> = Mutex::new(None);
 
 /// Returns the active catalog, if `ZWORD_WIN16_API` enabled one.
 pub(crate) fn active() -> Option<Arc<Win16ApiCatalog>> {
-    if let Ok(guard) = TEST_OVERRIDE.lock()
-        && let Some(value) = guard.as_ref()
-    {
-        return value.clone();
+    #[cfg(test)]
+    if let Some(value) = TEST_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return value;
     }
     ACTIVE.get_or_init(load_from_env).clone()
 }
 
-/// Overrides the active catalog for a test. `None` clears the override.
+/// Overrides the active catalog for the current test thread. `None` clears
+/// the override. The override is thread-local so parallel tests never see
+/// each other's catalogs.
 #[cfg(test)]
 pub(crate) fn set_active_for_test(value: Option<Arc<Win16ApiCatalog>>) {
-    *TEST_OVERRIDE.lock().expect("win16 api test lock") = value.map(Some);
+    TEST_OVERRIDE.with(|cell| *cell.borrow_mut() = value.map(Some));
+}
+
+fn auto_catalog() -> Option<Arc<Win16ApiCatalog>> {
+    AUTO_TRACE.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// Adds trace-derived facts to the automatic lowest-priority catalog layer.
+/// The caller validates the trace against the binary first.
+pub(crate) fn register_trace_catalog(catalog: Win16ApiCatalog) {
+    if catalog.is_empty() {
+        return;
+    }
+    let Ok(mut slot) = AUTO_TRACE.lock() else {
+        return;
+    };
+    match slot.as_mut() {
+        Some(existing) => {
+            let mut merged = (**existing).clone();
+            merged.merge_from(&catalog);
+            *existing = Arc::new(merged);
+        }
+        None => *slot = Some(Arc::new(catalog)),
+    }
+}
+
+/// Clears the automatic trace catalog and sibling cache for a test.
+#[cfg(test)]
+pub(crate) fn clear_auto_trace_for_test() {
+    if let Ok(mut slot) = AUTO_TRACE.lock() {
+        *slot = None;
+    }
+    if let Ok(mut cache) = SIBLING_EXPORTS.lock() {
+        cache.clear();
+    }
+}
+
+/// Remembers the directory of an opened NE image so its neighboring NE
+/// modules can supply ordinal export facts. Does nothing while neither a
+/// configured catalog nor automatic trace facts are active.
+pub(crate) fn note_image_dir(dir: &Path) {
+    if (active().is_none() && auto_catalog().is_none()) || dir.as_os_str().is_empty() {
+        return;
+    }
+    let Ok(mut dirs) = IMAGE_DIRS.lock() else {
+        return;
+    };
+    if !dirs.iter().any(|known| known == dir) && dirs.len() < MAX_SEARCH_DIRS {
+        dirs.push(dir.to_path_buf());
+    }
+}
+
+/// Looks up catalog facts for an NE import, merging the configured catalog,
+/// neighboring NE module exports, and automatic trace facts in descending
+/// precedence, field by field.
+pub(crate) fn lookup(target: &PeImportTarget) -> Option<Win16Api> {
+    if target.table != PeImportTable::NeRelocation || target.library.text.is_empty() {
+        return None;
+    }
+    let configured = active().and_then(|catalog| catalog.lookup_target(target).cloned());
+    let auto = auto_catalog().and_then(|catalog| catalog.lookup_target(target).cloned());
+    // A configured entry may supply only some facts (for example a
+    // trace-derived catalog names an ordinal without ABI bytes, or a JSON
+    // entry gives a name without bytes); fill the rest from the stronger of
+    // the remaining layers.
+    let needs_sibling = configured.as_ref().is_none_or(|api| {
+        api.name.is_none() || api.param_bytes.is_none() || api.preserves.is_none()
+    });
+    let sibling = (needs_sibling && (active().is_some() || auto.is_some()))
+        .then(|| resolve_sibling(&normalize_module(&target.library.text)))
+        .flatten()
+        .and_then(|catalog| catalog.lookup_target(target).cloned());
+    let mut merged = Win16Api {
+        name: None,
+        param_bytes: None,
+        preserves: None,
+        evidence: None,
+    };
+    let mut found = false;
+    for layer in [configured, sibling, auto] {
+        let Some(api) = layer else {
+            continue;
+        };
+        found = true;
+        if merged.name.is_none() {
+            merged.name = api.name;
+        }
+        if merged.param_bytes.is_none() {
+            merged.param_bytes = api.param_bytes;
+        }
+        if merged.preserves.is_none() {
+            merged.preserves = api.preserves;
+        }
+        if merged.evidence.is_none() {
+            merged.evidence = api.evidence;
+        }
+    }
+    found.then_some(merged)
+}
+
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs = IMAGE_DIRS.lock().map(|guard| guard.clone()).unwrap_or_default();
+    if let Ok(extra) = std::env::var("ZWORD_WIN16_MODULES") {
+        for piece in extra.split(';') {
+            let piece = piece.trim();
+            if !piece.is_empty() {
+                let dir = PathBuf::from(piece);
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn resolve_sibling(module: &str) -> Option<Arc<Win16ApiCatalog>> {
+    if (active().is_none() && auto_catalog().is_none()) || module.is_empty() {
+        return None;
+    }
+    let Ok(mut cache) = SIBLING_EXPORTS.lock() else {
+        return None;
+    };
+    if let Some(found) = cache.get(module) {
+        return found.clone();
+    }
+    let result = search_dirs()
+        .into_iter()
+        .find_map(|dir| load_ne_module_exports(&dir, module));
+    cache.insert(module.to_owned(), result.clone());
+    result
+}
+
+fn load_ne_module_exports(dir: &Path, module: &str) -> Option<Arc<Win16ApiCatalog>> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut path = None;
+    for entry in entries.take(MAX_DIR_ENTRIES).flatten() {
+        let candidate = entry.path();
+        let stem = candidate
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_ascii_uppercase);
+        let extension = candidate
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        if stem.as_deref() == Some(module)
+            && matches!(extension.as_deref(), Some("dll" | "exe" | "drv" | "ne") | None)
+            && candidate.is_file()
+        {
+            path = Some(candidate);
+            break;
+        }
+    }
+    let path = path?;
+    if std::fs::metadata(&path).ok()?.len() > MAX_SIBLING_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let mut cursor = Cursor::new(bytes.as_slice());
+    let offset = crate::ne::probe(&mut cursor).ok().flatten()?;
+    let parsed = crate::ne::parse_ne(&mut cursor, offset).ok()?;
+    let exports = crate::ne::read_ne_exports(&bytes, &parsed);
+    let image = exports
+        .iter()
+        .any(|export| export.address.is_some())
+        .then(|| crate::image::Image::open_without_trace(&path).ok())
+        .flatten();
+    let mut catalog = Win16ApiCatalog::default();
+    let mut attempted = 0usize;
+    for export in exports {
+        let name = export.name.as_deref().filter(|name| !name.is_empty());
+        let abi = match (image.as_ref(), export.address) {
+            (Some(image), Some(address)) if attempted < MAX_SIBLING_ABI_EXPORTS => {
+                attempted += 1;
+                crate::x86_16_abi::summarize_export(image, address)
+            }
+            _ => None,
+        }
+        .filter(|abi| abi.pops <= MAX_PARAM_BYTES && abi.pops % 2 == 0);
+        let param_bytes = abi.map(|abi| abi.pops);
+        let preserves = abi.and_then(|abi| abi.preserves);
+        if name.is_some() || param_bytes.is_some() {
+            catalog.insert_ordinal(module, export.ordinal, name, param_bytes, preserves, None);
+        }
+    }
+    (!catalog.by_ordinal.is_empty()).then(|| Arc::new(catalog))
 }
 
 fn load_from_env() -> Option<Arc<Win16ApiCatalog>> {
@@ -161,7 +381,7 @@ impl Win16ApiCatalog {
             ("GDI", CORE_GDI),
         ] {
             for &(ordinal, name, param_bytes) in rows {
-                catalog.insert_ordinal(module, ordinal, name, Some(param_bytes), None);
+                catalog.insert_ordinal(module, ordinal, Some(name), Some(param_bytes), None, None);
             }
         }
         catalog
@@ -183,6 +403,8 @@ impl Win16ApiCatalog {
             name: Option<String>,
             param_bytes: Option<u16>,
             preserves: Option<Vec<String>>,
+            #[serde(default)]
+            evidence: Option<Value>,
         }
         fn default_true() -> bool {
             true
@@ -219,15 +441,18 @@ impl Win16ApiCatalog {
                 };
                 match key.parse::<u16>() {
                     Ok(ordinal) => {
-                        let name = entry.name.as_deref().ok_or_else(|| {
-                            format!("ordinal entry {module}.{key} needs a name")
-                        })?;
+                        // A trace-derived ABI entry can carry `param_bytes` and
+                        // `evidence` without inventing an export name.
+                        if entry.name.is_none() && entry.evidence.is_none() {
+                            return Err(format!("ordinal entry {module}.{key} needs a name"));
+                        }
                         catalog.insert_ordinal(
                             &module,
                             ordinal,
-                            name,
+                            entry.name.as_deref(),
                             param_bytes,
                             preserves,
+                            entry.evidence.clone(),
                         );
                     }
                     Err(_) => {
@@ -240,6 +465,7 @@ impl Win16ApiCatalog {
                             entry.name.as_deref(),
                             param_bytes,
                             preserves,
+                            entry.evidence.clone(),
                         );
                     }
                 }
@@ -248,36 +474,111 @@ impl Win16ApiCatalog {
         Ok(catalog)
     }
 
-    fn insert_ordinal(
+    pub(crate) fn insert_ordinal(
         &mut self,
         module: &str,
         ordinal: u16,
-        name: &str,
+        name: Option<&str>,
         param_bytes: Option<u16>,
         preserves: Option<u32>,
+        evidence: Option<Value>,
     ) {
         self.by_ordinal.insert(
             (module.to_owned(), ordinal),
-            Win16Api::from_name(name, param_bytes, preserves),
+            Win16Api::from_parts(name, param_bytes, preserves, evidence),
         );
     }
 
-    fn insert_name(
+    pub(crate) fn insert_name(
         &mut self,
         module: &str,
         name: &str,
         display: Option<&str>,
         param_bytes: Option<u16>,
         preserves: Option<u32>,
+        evidence: Option<Value>,
     ) {
         self.by_name.insert(
             (module.to_owned(), name.to_owned()),
-            Win16Api {
-                name: display.map(str::to_owned),
-                param_bytes,
-                preserves: preserves.or_else(|| param_bytes.map(|_| WIN16_PASCAL_PRESERVES)),
-            },
+            Win16Api::from_parts(display, param_bytes, preserves, evidence),
         );
+    }
+
+    /// Adds another catalog's entries, replacing entries on the same key.
+    pub(crate) fn merge_from(&mut self, other: &Win16ApiCatalog) {
+        for (key, api) in &other.by_ordinal {
+            self.by_ordinal.insert(key.clone(), api.clone());
+        }
+        for (key, api) in &other.by_name {
+            self.by_name.insert(key.clone(), api.clone());
+        }
+    }
+
+    /// Serializes the catalog in the `ZWORD_WIN16_API` JSON format. The
+    /// `extends_core` key is omitted so that loading the document as
+    /// `ZWORD_WIN16_API` still extends the built-in core table.
+    pub fn to_json(&self) -> String {
+        let mut modules = serde_json::Map::new();
+        for ((module, ordinal), api) in &self.by_ordinal {
+            let mut row = serde_json::Map::new();
+            if let Some(name) = &api.name {
+                row.insert("name".to_owned(), Value::String(name.clone()));
+            }
+            if let Some(bytes) = api.param_bytes {
+                row.insert("param_bytes".to_owned(), Value::from(bytes));
+            }
+            if let Some(preserves) = api.preserves {
+                row.insert(
+                    "preserves".to_owned(),
+                    Value::Array(preserves_to_names(preserves).into_iter().map(Value::from).collect()),
+                );
+            }
+            if let Some(evidence) = &api.evidence {
+                row.insert("evidence".to_owned(), evidence.clone());
+            }
+            modules
+                .entry(module.clone())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .expect("module object")
+                .insert(ordinal.to_string(), Value::Object(row));
+        }
+        for ((module, name), api) in &self.by_name {
+            let mut row = serde_json::Map::new();
+            if let Some(display) = &api.name {
+                row.insert("name".to_owned(), Value::String(display.clone()));
+            }
+            if let Some(bytes) = api.param_bytes {
+                row.insert("param_bytes".to_owned(), Value::from(bytes));
+            }
+            if let Some(preserves) = api.preserves {
+                row.insert(
+                    "preserves".to_owned(),
+                    Value::Array(preserves_to_names(preserves).into_iter().map(Value::from).collect()),
+                );
+            }
+            if let Some(evidence) = &api.evidence {
+                row.insert("evidence".to_owned(), evidence.clone());
+            }
+            modules
+                .entry(module.clone())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .expect("module object")
+                .insert(name.clone(), Value::Object(row));
+        }
+        serde_json::to_string_pretty(&serde_json::json!({ "modules": modules }))
+            .expect("catalog JSON")
+    }
+
+    /// Number of catalog entries (ordinal and named combined).
+    pub fn len(&self) -> usize {
+        self.by_ordinal.len() + self.by_name.len()
+    }
+
+    /// Whether the catalog holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.by_ordinal.is_empty() && self.by_name.is_empty()
     }
 
     /// Looks up a Win16 API by normalized module name and ordinal.
@@ -305,6 +606,20 @@ impl Win16ApiCatalog {
         let symbol = target.name.as_ref()?.text.as_str();
         self.name(&module, symbol)
     }
+}
+
+fn preserves_to_names(bits: u32) -> Vec<&'static str> {
+    [
+        (WIN16_KEEPS_CX, "cx"),
+        (WIN16_KEEPS_DX, "dx"),
+        (WIN16_KEEPS_CS, "cs"),
+        (WIN16_KEEPS_CS_BASE, "cs_base"),
+        (WIN16_KEEPS_FLAGS, "flags"),
+        (WIN16_KEEPS_DF, "df"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, name)| (bits & bit != 0).then_some(name))
+    .collect()
 }
 
 fn preserves_from_names(
@@ -790,8 +1105,78 @@ const CORE_GDI: &[(u16, &str, u16)] = &[
 ];
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A minimal NE DLL exporting `(ordinal, name, code)` rows in segment 1.
+    /// An empty name leaves the ordinal unnamed; gaps are empty entry rows.
+    #[cfg(test)]
+    pub(crate) fn ne_dll_with_exports(rows: &[(u16, &str, &[u8])]) -> Vec<u8> {
+        fn put16(bytes: &mut [u8], at: usize, value: u16) {
+            bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let ne = 0x40usize;
+        let segment_table = 0x40usize;
+        let max_ordinal = rows.iter().map(|row| row.0).max().unwrap_or(0);
+        let mut code = Vec::new();
+        let mut offsets = BTreeMap::new();
+        for &(ordinal, _, bytes) in rows {
+            offsets.insert(ordinal, code.len() as u16);
+            code.extend_from_slice(bytes);
+        }
+        let mut entry = Vec::new();
+        for ordinal in 1..=max_ordinal {
+            match offsets.get(&ordinal) {
+                Some(offset) => {
+                    let offset = offset.to_le_bytes();
+                    entry.extend_from_slice(&[1, 1, 0, offset[0], offset[1]]);
+                }
+                None => entry.extend_from_slice(&[1, 0]),
+            }
+        }
+        entry.extend_from_slice(&[0, 0]);
+        let entry_at = ne + segment_table + 8;
+        let mut file = vec![0_u8; entry_at];
+        file[0..2].copy_from_slice(b"MZ");
+        file[0x3c..0x40].copy_from_slice(&(ne as u32).to_le_bytes());
+        file[ne..ne + 2].copy_from_slice(b"NE");
+        file[ne + 2] = 5;
+        put16(&mut file, ne + 4, (entry_at - ne) as u16);
+        put16(&mut file, ne + 6, entry.len() as u16);
+        put16(&mut file, ne + 0x1c, 1); // one segment
+        put16(&mut file, ne + 0x22, segment_table as u16);
+        put16(&mut file, ne + 0x32, 4);
+        file[ne + 0x36] = 2;
+        file.extend_from_slice(&entry);
+        while file.len() % 16 != 0 {
+            file.push(0);
+        }
+        let sector = (file.len() >> 4) as u16;
+        put16(&mut file, ne + segment_table, sector);
+        put16(&mut file, ne + segment_table + 2, code.len() as u16);
+        file.extend_from_slice(&code);
+        if rows.iter().any(|row| !row.1.is_empty()) {
+            let names_at = file.len();
+            for &(ordinal, name, _) in rows {
+                if name.is_empty() {
+                    continue;
+                }
+                file.extend_from_slice(&ordinal.to_le_bytes());
+                file.push(name.len() as u8);
+                file.extend_from_slice(name.as_bytes());
+            }
+            file.extend_from_slice(&0_u16.to_le_bytes());
+            file[ne + 0x2c..ne + 0x30].copy_from_slice(&(names_at as u32).to_le_bytes());
+        }
+        file
+    }
+
+    /// A minimal NE DLL with `ordinal` exports whose `ordinal` has a
+    /// non-resident name-table entry `name` and a body of `retf`.
+    #[cfg(test)]
+    pub(crate) fn ne_dll_with_export(ordinal: u16, name: &str) -> Vec<u8> {
+        ne_dll_with_exports(&[(ordinal, name, &[0xcb, 0x90])])
+    }
 
     fn import(library: &str, name: Option<&str>, ordinal: Option<u16>) -> PeImportTarget {
         PeImportTarget {
@@ -896,5 +1281,89 @@ mod tests {
         )
         .unwrap();
         assert!(only.ordinal("KERNEL", 15).is_none());
+    }
+
+    #[test]
+    fn json_catalog_round_trips_trace_evidence_and_name_less_ordinals() {
+        let text = r#"{
+          "modules": {
+            "MFC200": {
+              "7": {
+                "param_bytes": 12,
+                "evidence": {"format": "zword-ne-trace", "binary_id": "a1b2", "site": "0x10024"}
+              }
+            }
+          }
+        }"#;
+        let catalog = Win16ApiCatalog::from_json(text).unwrap();
+        let api = catalog.ordinal("MFC200", 7).unwrap();
+        assert_eq!(api.name, None);
+        assert_eq!(api.param_bytes, Some(12));
+        assert_eq!(api.preserves, Some(WIN16_PASCAL_PRESERVES));
+        assert_eq!(api.evidence.as_ref().unwrap()["site"], "0x10024");
+        let emitted = catalog.to_json();
+        let reloaded = Win16ApiCatalog::from_json(&emitted).unwrap();
+        assert_eq!(reloaded.ordinal("MFC200", 7), catalog.ordinal("MFC200", 7));
+        assert_eq!(reloaded.ordinal("KERNEL", 15).unwrap().name.as_deref(), Some("GlobalAlloc"));
+    }
+
+    #[test]
+    fn sibling_ne_module_exports_resolve_ordinal_names() {
+        let dll = ne_dll_with_export(7, "CWndCreate");
+        let dir = std::env::temp_dir().join(format!("zword-win16-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MYLIB.DLL");
+        std::fs::write(&path, &dll).unwrap();
+        let catalog = load_ne_module_exports(&dir, "MYLIB").expect("the sibling's export names");
+        assert_eq!(
+            catalog
+                .lookup_target(&import("MYLIB", None, Some(7)))
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("CWndCreate")
+        );
+        assert!(catalog.lookup_target(&import("MYLIB", None, Some(8))).is_none());
+        assert!(load_ne_module_exports(&dir, "OTHER").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_ne_module_exports_summarize_export_abi() {
+        let dll = ne_dll_with_exports(&[
+            // mov cx, 7; inc dx; retf 6
+            (7, "CWndCreate", &[0xb9, 0x07, 0x00, 0x42, 0xca, 0x06, 0x00]),
+            // Unnamed export: retf 16
+            (9, "", &[0xca, 0x10, 0x00]),
+        ]);
+        let dir = std::env::temp_dir().join(format!("zword-win16-api-abi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ABILIB.DLL"), &dll).unwrap();
+        let catalog = load_ne_module_exports(&dir, "ABILIB").expect("the sibling's exports");
+        let create = catalog
+            .lookup_target(&import("ABILIB", None, Some(7)))
+            .unwrap();
+        assert_eq!(create.name.as_deref(), Some("CWndCreate"));
+        assert_eq!(create.param_bytes, Some(6));
+        assert_eq!(create.stack_slots(), Some(3));
+        assert_eq!(
+            create.preserves,
+            Some(WIN16_KEEPS_CS | WIN16_KEEPS_CS_BASE | WIN16_KEEPS_DF)
+        );
+        let unnamed = catalog
+            .lookup_target(&import("ABILIB", None, Some(9)))
+            .unwrap();
+        assert_eq!(unnamed.name, None);
+        assert_eq!(unnamed.param_bytes, Some(16));
+        assert_eq!(
+            unnamed.preserves,
+            Some(WIN16_PASCAL_PRESERVES | WIN16_KEEPS_CX | WIN16_KEEPS_DX)
+        );
+        assert!(
+            catalog
+                .lookup_target(&import("ABILIB", None, Some(8)))
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

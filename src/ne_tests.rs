@@ -3773,4 +3773,320 @@ fn win16_api_catalog_names_and_models_import_calls() {
         call.effects
     );
     assert!(decompiled(&graph).contains("CWnd::Create("));
+
+    // A neighboring NE DLL supplies the export name for an ordinal-only
+    // import even when no JSON entry names it.
+    let dir = std::env::temp_dir().join(format!("zword-win16-neighbor-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dll = dir.join("MYLIB.DLL");
+    std::fs::write(
+        &dll,
+        crate::win16_api::tests::ne_dll_with_export(7, "CWndCreate"),
+    )
+    .unwrap();
+    let app_path = dir.join("APP.EXE");
+    std::fs::write(&app_path, win16_catalog_module("MYLIB", 7, &[])).unwrap();
+    crate::win16_api::set_active_for_test(Some(Arc::new(
+        crate::win16_api::Win16ApiCatalog::default(),
+    )));
+    crate::win16_api::note_image_dir(&dir);
+    let image = Image::open(&app_path).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let listing = decompiled(&graph);
+    assert!(listing.contains("CWndCreate("), "{listing}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ne_trace_feedback_produces_usable_catalog_and_annotations() {
+    let dir = std::env::temp_dir().join(format!("zword-ne-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app_path = dir.join("APP.EXE");
+    std::fs::write(&app_path, win16_catalog_module("MFC200", 7, &[])).unwrap();
+    std::fs::write(
+        dir.join("MFC200.DLL"),
+        crate::win16_api::tests::ne_dll_with_export(7, "CWndCreate"),
+    )
+    .unwrap();
+    let binary_id = crate::store::hash_file(&app_path).unwrap();
+    let trace = serde_json::json!({
+        "format": crate::ne_trace::TRACE_FORMAT,
+        "version": crate::ne_trace::TRACE_VERSION,
+        "binary_id": binary_id,
+        "module": "APP.EXE",
+        "provenance": { "collector": "dosbox-x", "guest": "windows-98" },
+        "coverage": { "instructions": 12, "partial": true },
+        "events": [
+            { "kind": "call", "at": "0x10000", "target": { "import": "MFC200.7" },
+              "far": true, "sp_before": 0x8ef0, "sp_after": 0x8eea },
+            { "kind": "interrupt", "at": "0x10004", "vector": "0x21", "ah": "0x09" }
+        ]
+    })
+    .to_string();
+
+    let doc = crate::ne_trace::TraceDocument::parse(&trace).unwrap();
+    doc.validate_binary_id(&binary_id).unwrap();
+    let image = Image::open(&app_path).unwrap();
+    doc.validate_against(&image).unwrap();
+    let feedback = crate::ne_trace::translate(&doc).unwrap();
+    assert!(feedback.conflicts.is_empty(), "{:?}", feedback.conflicts);
+    let catalog_json = crate::ne_trace::to_catalog_json(&feedback);
+    let annotations = crate::ne_trace::to_annotations_document(&feedback, &binary_id);
+    assert_eq!(annotations["format"], "zword-annotations");
+    assert!(annotations["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["value"] == "/* trace: int 0x21 ah=0x09 */"));
+
+    // The trace-derived catalog changes the pseudocode when a sibling DLL
+    // supplies the export name for the ordinal.
+    let catalog = Arc::new(crate::win16_api::Win16ApiCatalog::from_json(&catalog_json).unwrap());
+    crate::win16_api::set_active_for_test(Some(catalog));
+    crate::win16_api::note_image_dir(&dir);
+    let image = Image::open(&app_path).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    assert!(
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| instruction.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::AbiCall {
+                    convention: crate::ir::CallConvention::X86_16(conv),
+                    ..
+                } if conv.callee_pops == 2
+                    && conv.stack_slots == Some(1)
+                    && conv.basis == crate::ir::X86_16Basis::Win16Api
+            ))),
+        "{:?}",
+        ir.blocks
+    );
+    assert!(decompiled(&graph).contains("CWndCreate("), "{}", decompiled(&graph));
+
+    crate::win16_api::set_active_for_test(None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sibling_ne_module_export_abi_models_import_call() {
+    let dir = std::env::temp_dir().join(format!("zword-win16-export-abi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // mov cx, 7; inc dx; retf 6: a far export that pops three stack words and
+    // leaves CS, CS_BASE and DF unchanged.
+    let dll = crate::win16_api::tests::ne_dll_with_exports(&[(
+        7,
+        "CreateWindowEx",
+        &[0xb9, 0x07, 0x00, 0x42, 0xca, 0x06, 0x00],
+    )]);
+    std::fs::write(dir.join("ABIDLL.DLL"), dll).unwrap();
+    let app_path = dir.join("APP.EXE");
+    std::fs::write(&app_path, win16_catalog_module("ABIDLL", 7, &[])).unwrap();
+    crate::win16_api::set_active_for_test(Some(Arc::new(
+        crate::win16_api::Win16ApiCatalog::default(),
+    )));
+    let image = Image::open(&app_path).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    let keeps = crate::win16_api::WIN16_KEEPS_CS
+        | crate::win16_api::WIN16_KEEPS_CS_BASE
+        | crate::win16_api::WIN16_KEEPS_DF;
+    assert!(
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(
+                |instruction| instruction.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::AbiCall {
+                        convention: crate::ir::CallConvention::X86_16(conv),
+                        ..
+                    } if conv.far
+                        && conv.callee_pops == 6
+                        && conv.stack_slots == Some(3)
+                        && conv.preserves == Some(keeps)
+                        && conv.basis == crate::ir::X86_16Basis::Win16Api
+                ))
+            ),
+        "{:?}",
+        ir.blocks
+    );
+    let listing = decompiled(&graph);
+    assert!(listing.contains("CreateWindowEx("), "{listing}");
+    crate::win16_api::set_active_for_test(None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sidecar_trace_is_applied_automatically_and_absence_stays_static() {
+    crate::win16_api::clear_auto_trace_for_test();
+    crate::annotations::clear_trace_overlays_for_test();
+    let base = std::env::temp_dir().join(format!("zword-ne-auto-trace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let app_dir = base.join("app");
+    let store = base.join("store");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+
+    let app_path = app_dir.join("APP.EXE");
+    std::fs::write(&app_path, win16_catalog_module("AUTODLL", 7, &[])).unwrap();
+    // A DLL whose export name is static, but whose body (`jmp ax`) has no
+    // static ABI summary, so the trace supplies the argument bytes.
+    std::fs::write(
+        app_dir.join("AUTODLL.DLL"),
+        crate::win16_api::tests::ne_dll_with_exports(&[(7, "AutoCreate", &[0xff, 0xe0, 0xcb])]),
+    )
+    .unwrap();
+    let binary_id = crate::store::hash_file(&app_path).unwrap();
+    let trace = serde_json::json!({
+        "format": crate::ne_trace::TRACE_FORMAT,
+        "version": crate::ne_trace::TRACE_VERSION,
+        "binary_id": binary_id,
+        "module": "APP.EXE",
+        "provenance": { "collector": "dosbox-x", "guest": "windows-98" },
+        "coverage": { "instructions": 20, "partial": false },
+        "events": [
+            { "kind": "call", "at": "0x10000", "target": { "import": "AUTODLL.7" },
+              "far": true, "sp_before": 0x8ef0, "sp_after": 0x8eea },
+            { "kind": "interrupt", "at": "0x10003", "vector": "0x21", "ah": "0x09" },
+            { "kind": "call", "at": "0x10010", "target": "0x10018",
+              "far": true, "indirect": true, "sp_before": 0x8ef0, "sp_after": 0x8ef0 }
+        ]
+    });
+    std::fs::write(
+        app_dir.join(format!("APP.EXE{}", crate::ne_trace::SIDECAR_SUFFIX)),
+        trace.to_string(),
+    )
+    .unwrap();
+
+    let target =
+        crate::onecall::resolve_cli_target(&store, app_path.to_str().unwrap(), 1 << 20).unwrap();
+    assert_eq!(target.binary_id, binary_id);
+
+    // The sidecar's annotations are visible read-only; the store revision
+    // stays 0 because nothing was written to the annotation log.
+    let set = crate::annotations::load(&store, &binary_id).unwrap();
+    assert_eq!(set.revision(), 0);
+    assert_eq!(
+        set.get(
+            crate::annotations::ADDRESS_COMMENT,
+            &crate::annotations::address_key(0x10003)
+        )
+        .and_then(|entry| entry.value.as_str()),
+        Some("/* trace: int 0x21 ah=0x09 */")
+    );
+    assert!(
+        set.get(
+            crate::annotations::FUNCTION_DEFINITION,
+            &crate::annotations::address_key(0x10018)
+        )
+        .is_some()
+    );
+    assert_eq!(crate::annotations::revision(&store, &binary_id).unwrap(), 0);
+
+    // The trace catalog supplies the two popped argument bytes; the sibling
+    // DLL still supplies the export name.
+    let snapshot = crate::store::open_snapshot(&store, &binary_id).unwrap();
+    let image = Image::open(&snapshot).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    assert!(
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| instruction.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::AbiCall {
+                    convention: crate::ir::CallConvention::X86_16(conv),
+                    ..
+                } if conv.callee_pops == 2
+                    && conv.stack_slots == Some(1)
+                    && conv.basis == crate::ir::X86_16Basis::Win16Api
+            ))),
+        "{:?}",
+        ir.blocks
+    );
+    let listing = decompiled(&graph);
+    assert!(listing.contains("AutoCreate("), "{listing}");
+
+    // Without a sidecar trace the same shape stays on the static path.
+    let plain_dir = base.join("plain");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let plain = plain_dir.join("PLAIN.EXE");
+    std::fs::write(&plain, win16_catalog_module("PLAINLIB", 7, &[])).unwrap();
+    let image = Image::open(&plain).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    assert!(
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| instruction.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::AbiCall {
+                    convention: crate::ir::CallConvention::X86_16(conv),
+                    ..
+                } if conv.callee_pops == 0 && conv.basis == crate::ir::X86_16Basis::Assumed
+            ))),
+        "{:?}",
+        ir.blocks
+    );
+    assert!(decompiled(&graph).contains("PLAINLIB_ordinal_7("));
+
+    crate::win16_api::clear_auto_trace_for_test();
+    crate::annotations::clear_trace_overlays_for_test();
+    let _ = std::fs::remove_dir_all(&base);
 }

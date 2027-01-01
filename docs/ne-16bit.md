@@ -646,6 +646,82 @@ catalog is inactive when `ZWORD_WIN16_API` is unset. Decompilation results are
 cached by binary ID and profile, so enabling or editing the catalog for an
 already-analysed binary requires regenerating its stored result.
 
+### Neighboring NE modules
+
+While the catalog is active (or a sidecar trace was loaded, see below),
+ordinal-only imports are also resolved from the
+export tables of NE modules beside the analyzed image: an `MFC200.7` call
+takes the name of export 7 from `MFC200.DLL` (or `.EXE`/`.DRV`) in the same
+directory, without a hand-written JSON entry. Extra search directories can be
+listed with `ZWORD_WIN16_MODULES` (semicolon-separated):
+
+```powershell
+$env:ZWORD_WIN16_API = 'core'
+$env:ZWORD_WIN16_MODULES = 'C:\oldapp\DLL;C:\win16\sys'
+zword decompile --entry C:\oldapp\APP.EXE
+```
+
+An explicit JSON entry takes precedence over a neighboring module's export
+facts. Only files with a valid NE header and export table are used.
+
+Each export entry's code is also summarized statically. When every reachable
+return of a far export pops the same even byte count (`retf N`), that count is
+the module's `param_bytes`; the callee-write scan over the same body gives
+the tracked caller state the export preserves (`preserves`). Both facts are
+recorded per ordinal, including ordinal-only exports with no name, and apply
+only when the body is fully understood; otherwise the export keeps just its
+name. Call-site evidence (pushes and `add sp, N` cleanup) still takes
+precedence over the catalog, and a JSON entry overrides the neighboring
+module's facts.
+
+### Trace feedback
+
+Runtime traces collected outside zword (for example with DOSBox-X and a
+Windows 98 guest) can be translated offline into the two artifacts above. The
+translator never connects to a debugger, never writes a store, and never
+overrides static facts; conflicts are reported and static evidence wins. See
+`docs/ne-trace-feedback.md` for the `zword-ne-trace` v1 contract.
+
+```powershell
+zword ne-trace-translate trace.json --binary APP.EXE `
+    --emit-catalog win16-catalog.json --emit-annotations annotations.json
+$env:ZWORD_WIN16_API = 'win16-catalog.json'
+zword decompile --entry APP.EXE
+```
+
+`--binary` checks the trace's `binary_id` against the file's SHA-256 and
+checks every event address against the NE segment table. `--emit-catalog`
+writes the trace-derived `ZWORD_WIN16_API` JSON (ordinal entries may carry
+`param_bytes` and `evidence` without inventing a name), and
+`--emit-annotations` writes a `zword-annotations` document ready for
+`import_annotations` with `by: agent` and a `trace-ingest:<collector>`
+author. Only Phase 1 (offline translation) exists today; the ingest command
+and MCP tools are planned in `docs/ne-trace-feedback.md`.
+
+### Automatic sidecar traces
+
+A trace does not need a manual translate/apply pass when it is stored beside
+the analyzed image as `*.ne-trace.json` (for example
+`APP.EXE.ne-trace.json`). Opening or importing an NE image scans its own
+directory for up to 8 files with that suffix; a file is applied only when its
+`binary_id` equals the image's SHA-256 and every event address lies in the
+NE segment table. Malformed, oversized or mismatched traces are ignored
+silently.
+
+Applied traces are merged into the same two layers the manual workflow uses,
+always below static evidence:
+
+1. static call-site evidence and configured `ZWORD_WIN16_API` JSON,
+2. neighboring NE module export facts,
+3. automatic trace facts (a read-only catalog layer per ordinal; configured
+   fields win field by field),
+4. automatic trace annotations (a read-only overlay on the annotation view;
+   entries already stored in a store keep precedence, and the overlay never
+   writes the store or changes its revision).
+
+With no matching sidecar file, behavior is exactly the static analysis:
+imports stay `Assumed` and no annotations are added.
+
 ## Known limitations
 
 - A sweep of an NE module seeds the exported entry points as candidates

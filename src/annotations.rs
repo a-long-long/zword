@@ -1905,7 +1905,148 @@ fn remember(root: &Path, binary_id: &str, set: &Arc<AnnotationSet>) {
 /// The current annotation set of a binary, as every answer shows it
 /// ([`shown`]).
 pub fn load(root: &Path, binary_id: &str) -> Result<Arc<AnnotationSet>> {
-    Ok(shown(root, binary_id, load_stored(root, binary_id)?))
+    let stored = shown(root, binary_id, load_stored(root, binary_id)?);
+    Ok(with_trace_overlay(root, binary_id, stored))
+}
+
+/// Trace-derived annotations registered for one binary, lowest precedence.
+struct TraceOverlay {
+    root: PathBuf,
+    binary_id: String,
+    set: Arc<AnnotationSet>,
+    generation: u64,
+}
+
+const MAX_TRACE_OVERLAYS: usize = 64;
+static TRACE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn trace_overlays() -> &'static Mutex<Vec<TraceOverlay>> {
+    static OVERLAYS: OnceLock<Mutex<Vec<TraceOverlay>>> = OnceLock::new();
+    OVERLAYS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+type TraceMerged = (
+    PathBuf,
+    String,
+    u64,
+    u64,
+    Arc<AnnotationSet>,
+);
+
+fn trace_merged() -> &'static Mutex<Vec<TraceMerged>> {
+    static MERGED: OnceLock<Mutex<Vec<TraceMerged>>> = OnceLock::new();
+    MERGED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers trace-derived annotations for `(root, binary_id)` as a
+/// read-only, lowest-precedence overlay. The store and its revisions are
+/// untouched: entries the store already holds win, and a later run without
+/// the trace sidecar is pure static analysis again.
+pub(crate) fn register_trace_overlay(
+    root: &Path,
+    binary_id: &str,
+    edits: &[Edit],
+    author: &str,
+) {
+    let binary_id = binary_id.to_ascii_lowercase();
+    let mut set = AnnotationSet::default();
+    for edit in edits {
+        let (kind, key, value) = match edit {
+            Edit::Set { kind, key, value } | Edit::Restore { kind, key, value, .. } => {
+                (kind, key, value)
+            }
+            Edit::Remove { .. } => continue,
+        };
+        if kind.trim().is_empty() || key.trim().is_empty() {
+            continue;
+        }
+        set.insert(
+            kind,
+            key,
+            Entry {
+                value: value.clone(),
+                by: Source::Agent,
+                author: Some(author.to_owned()),
+                time_ms: 0,
+                revision: 0,
+            },
+        );
+    }
+    if set.is_empty() {
+        return;
+    }
+    let generation = TRACE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let Ok(mut overlays) = trace_overlays().lock() else {
+        return;
+    };
+    overlays.retain(|overlay| !(overlay.root == root && overlay.binary_id == binary_id));
+    if overlays.len() >= MAX_TRACE_OVERLAYS {
+        overlays.remove(0);
+    }
+    overlays.push(TraceOverlay {
+        root: root.to_owned(),
+        binary_id,
+        set: Arc::new(set),
+        generation,
+    });
+}
+
+/// Removes all trace overlays and their merged caches (tests).
+#[cfg(test)]
+pub(crate) fn clear_trace_overlays_for_test() {
+    if let Ok(mut overlays) = trace_overlays().lock() {
+        overlays.clear();
+    }
+    if let Ok(mut merged) = trace_merged().lock() {
+        merged.clear();
+    }
+}
+
+fn with_trace_overlay(
+    root: &Path,
+    binary_id: &str,
+    stored: Arc<AnnotationSet>,
+) -> Arc<AnnotationSet> {
+    let id = binary_id.to_ascii_lowercase();
+    let Some((generation, overlay)) = trace_overlays()
+        .lock()
+        .ok()
+        .and_then(|overlays| {
+            overlays
+                .iter()
+                .rev()
+                .find(|overlay| overlay.root == root && overlay.binary_id == id)
+                .map(|overlay| (overlay.generation, overlay.set.clone()))
+        })
+    else {
+        return stored;
+    };
+    let revision = stored.revision();
+    if let Ok(cache) = trace_merged().lock()
+        && let Some((_, _, _, _, merged)) = cache.iter().find(|(r, b, rev, version, _)| {
+            r == root && b == &id && *rev == revision && *version == generation
+        })
+    {
+        return merged.clone();
+    }
+    let mut merged = (*stored).clone();
+    merged.derived = OnceLock::new();
+    merged.memo = Memo::default();
+    merged.recent = Recent::default();
+    for (kind, key, entry) in overlay.iter() {
+        if merged.get(kind, key).is_none() {
+            merged.insert(kind, key, entry.clone());
+        }
+    }
+    let merged = Arc::new(merged);
+    if let Ok(mut cache) = trace_merged().lock() {
+        cache.retain(|(r, b, rev, _, _)| !(r == root && b == &id && *rev == revision));
+        if cache.len() >= MAX_TRACE_OVERLAYS {
+            cache.remove(0);
+        }
+        cache.push((root.to_owned(), id, revision, generation, merged.clone()));
+    }
+    merged
 }
 
 /// `stored` without the wrong entries an earlier version read from a

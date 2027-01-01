@@ -1264,6 +1264,16 @@ impl Image {
 
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let image = Self::open_input(path, file.into())?;
+        crate::ne_trace::auto_register_opened(path, &image);
+        Ok(image)
+    }
+
+    /// Opens an image without applying sidecar trace feedback. Used where an
+    /// image is inspected as evidence for another analysis (neighboring NE
+    /// modules), not analyzed on its own.
+    pub(crate) fn open_without_trace(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         Self::open_input(path, file.into())
     }
 
@@ -1483,6 +1493,7 @@ impl Image {
             // per 64 KiB window, so a segment's offset o in segment n is
             // the address (n << 16) | o.
             let module = crate::ne::parse_ne(&mut source, offset)?;
+            crate::win16_api::note_image_dir(path.parent().unwrap_or(path));
             if !module.segments.is_empty() {
                 open_warnings.push(
                     "NE code is addressed one segment per 64 KiB window: a segment's offset o in \

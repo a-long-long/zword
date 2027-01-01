@@ -3094,12 +3094,9 @@ pub fn import_display_name(target: &PeImportTarget) -> String {
         .and_then(|name| crate::demangle_msvc::qualified_name(&name.text))
         .map(|qualified| super::callees::c_identifier(&qualified))
         .or_else(|| {
-            crate::win16_api::active().and_then(|catalog| {
-                catalog
-                    .lookup_target(target)
-                    .and_then(|api| api.name.as_deref())
-                    .map(super::callees::c_identifier)
-            })
+            crate::win16_api::lookup(target)
+                .and_then(|api| api.name)
+                .map(|name| super::callees::c_identifier(&name))
         })
         .unwrap_or_else(|| import_name(target))
 }

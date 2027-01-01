@@ -316,7 +316,8 @@ pub mod libsig;
 // 16-bit NE (New Executable) format for Windows 3.x and OS/2 1.x.
 pub mod ne;
 mod ne_far_refs;
-mod win16_api;
+pub mod ne_trace;
+pub mod win16_api;
 mod x86_16_abi;
 // Plain DOS programs (MZ) without a newer format after the stub.
 pub(crate) mod dos_view;

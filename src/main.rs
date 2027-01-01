@@ -2339,6 +2339,26 @@ enum Command {
         #[command(flatten)]
         args: zword::annotations::cli::ImportArgs,
     },
+    /// Translate a zword-ne-trace v1 document offline into Win16 catalog and
+    /// annotation feedback (no debugger connection, no store writes).
+    NeTraceTranslate {
+        trace: PathBuf,
+        /// NE file the trace came from; validates the SHA-256 and segment table.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Expected binary ID (SHA-256) of the analyzed NE file.
+        #[arg(long)]
+        binary_id: Option<String>,
+        /// Write the generated Win16 catalog JSON (use as ZWORD_WIN16_API).
+        #[arg(long)]
+        emit_catalog: Option<PathBuf>,
+        /// Write the generated zword-annotations document.
+        #[arg(long)]
+        emit_annotations: Option<PathBuf>,
+        /// Write the conflict and coverage report JSON.
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
     /// Compare two builds of one binary: matched, changed, added and removed
     /// functions, and what differs inside a matched pair. One call from two
     /// paths or binary IDs; repeat the same call while it answers preparing.
@@ -5168,6 +5188,46 @@ fn run(command: Command) -> Result<()> {
         Command::AnnotationsImport { target, args } => {
             target.run(|session| zword::annotations::cli::import(session, &args))?
         }
+        Command::NeTraceTranslate {
+            trace,
+            binary,
+            binary_id,
+            emit_catalog,
+            emit_annotations,
+            report,
+        } => {
+            let text = std::fs::read_to_string(&trace)
+                .map_err(|error| anyhow::anyhow!("cannot read trace {}: {error}", trace.display()))?;
+            let doc = zword::ne_trace::TraceDocument::parse(&text)?;
+            if let Some(expected) = &binary_id {
+                doc.validate_binary_id(expected)?;
+            }
+            if let Some(path) = &binary {
+                let digest = store::hash_file(path)?;
+                doc.validate_binary_id(&digest)?;
+                let image = zword::image::Image::open(path)?;
+                doc.validate_against(&image)?;
+            }
+            let feedback = zword::ne_trace::translate(&doc)?;
+            let catalog = zword::ne_trace::to_catalog_json(&feedback);
+            let annotations = serde_json::to_string_pretty(
+                &zword::ne_trace::to_annotations_document(&feedback, &doc.binary_id),
+            )?;
+            let report_json = feedback.report_json();
+            let report_text = serde_json::to_string_pretty(&report_json)?;
+            for (path, content) in [
+                (&emit_catalog, catalog.as_str()),
+                (&emit_annotations, annotations.as_str()),
+                (&report, report_text.as_str()),
+            ] {
+                if let Some(path) = path {
+                    validate_sweep_export_output(path)?;
+                    std::fs::write(path, content)
+                        .map_err(|error| anyhow::anyhow!("cannot write {}: {error}", path.display()))?;
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&report_json)?);
+        }
         Command::TypesDefine { target, args } => {
             target.run(|session| zword::types::cli::define(session, &args))?
         }
@@ -6023,6 +6083,50 @@ mod decompile_parser_tests {
             };
             assert_eq!(max_bytes, expected, "{flags}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ne_trace_parser_tests {
+    use super::*;
+
+    #[test]
+    fn ne_trace_translate_parses_all_outputs() {
+        let args: Vec<OsString> = [
+            "zword",
+            "ne-trace-translate",
+            "trace.json",
+            "--binary",
+            "APP.EXE",
+            "--emit-catalog",
+            "catalog.json",
+            "--emit-annotations",
+            "annotations.json",
+            "--report",
+            "report.json",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let (command, store) = parse_full_command(&args, Cli::command);
+        assert!(store.is_none());
+        let Command::NeTraceTranslate {
+            trace,
+            binary,
+            binary_id,
+            emit_catalog,
+            emit_annotations,
+            report,
+        } = command
+        else {
+            panic!("expected ne-trace-translate");
+        };
+        assert_eq!(trace, PathBuf::from("trace.json"));
+        assert_eq!(binary, Some(PathBuf::from("APP.EXE")));
+        assert_eq!(binary_id, None);
+        assert_eq!(emit_catalog, Some(PathBuf::from("catalog.json")));
+        assert_eq!(emit_annotations, Some(PathBuf::from("annotations.json")));
+        assert_eq!(report, Some(PathBuf::from("report.json")));
     }
 }
 

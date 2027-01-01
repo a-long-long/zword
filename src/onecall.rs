@@ -465,6 +465,8 @@ fn import_mapped(
         .read_to_end(&mut head)?;
     file.seek(SeekFrom::Start(0))?;
     let mut target = import_open_file(root, canonical, file, max_input_bytes)?;
+    crate::win16_api::note_image_dir(canonical.parent().unwrap_or(canonical));
+    crate::ne_trace::auto_register_imported(root, canonical, &target.binary_id);
     if sniff(&head).is_some() {
         let snapshot = match &target.snapshot {
             Some(snapshot) => snapshot.clone(),

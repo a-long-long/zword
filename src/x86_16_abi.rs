@@ -535,6 +535,33 @@ fn summarize_callee(image: &Image, target: u64) -> Option<CalleeSummary> {
     summary
 }
 
+/// The statically proven ABI of a 16-bit NE export, as consumed by the Win16
+/// import catalog: argument bytes its returns pop and the tracked caller
+/// state its body leaves unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExportAbi {
+    /// Bytes every reachable return of the export pops from the stack.
+    pub pops: u16,
+    /// Tracked caller state the export's body never writes, when the
+    /// callee-write scan understood its whole body.
+    pub preserves: Option<u32>,
+}
+
+/// Summarizes the ABI of an NE export entry point from its code. Only a far
+/// export (as Win16 entry points are) whose returns all agree gives a
+/// summary; the callee-write summary is optional.
+pub(crate) fn summarize_export(image: &Image, target: u64) -> Option<ExportAbi> {
+    let summary = summarize_callee(image, target)?;
+    if !summary.far {
+        return None;
+    }
+    Some(ExportAbi {
+        pops: summary.pops,
+        preserves: summarize_callee_writes(image, target, &mut BTreeMap::new())
+            .map(CalleeWrites::preserved),
+    })
+}
+
 /// The stack argument slots a direct callee's body reads, and its return
 /// address width as its returns show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1276,7 +1303,6 @@ pub(crate) fn model_calls(
     let summaries = callee_summaries(graph);
     let arguments = callee_arguments(graph);
     let preserves = callee_preserves(graph);
-    let catalog = crate::win16_api::active();
     for (block, lifted) in graph.blocks.iter().zip(blocks.iter_mut()) {
         if block.instructions.len() != lifted.instructions.len() {
             continue;
@@ -1311,15 +1337,10 @@ pub(crate) fn model_calls(
             };
             let far = is_far_call(&decoded);
             let cleanup = caller_cleanup(graph, block, index);
-            let import_api = catalog.as_deref().and_then(|catalog| {
-                let transfer = record.pe_import.as_deref()?;
-                if transfer.target.table != crate::pe_metadata::PeImportTable::NeRelocation
-                    || transfer.target.library.text.is_empty()
-                {
-                    return None;
-                }
-                catalog.lookup_target(&transfer.target)
-            });
+            let import_api = record
+                .pe_import
+                .as_deref()
+                .and_then(|transfer| crate::win16_api::lookup(&transfer.target));
             let import_pushed = (schema_version
                 >= crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
                 && is_ne_import_call(record))
@@ -1351,7 +1372,7 @@ pub(crate) fn model_calls(
             // known Win16 API prototype supplies its Pascal argument bytes.
             if callee_pops == 0
                 && cleanup.is_none()
-                && let Some(bytes) = import_api.and_then(|api| api.param_bytes)
+                && let Some(bytes) = import_api.as_ref().and_then(|api| api.param_bytes)
                 && bytes > 0
             {
                 callee_pops = bytes;
@@ -1393,7 +1414,7 @@ pub(crate) fn model_calls(
                         .get(address)
                         .filter(|arguments| arguments.far == far)
                         .map(|arguments| arguments.slots),
-                    _ => import_api.and_then(|api| api.stack_slots()),
+                    _ => import_api.as_ref().and_then(|api| api.stack_slots()),
                 })
                 .flatten();
             let keeps = (schema_version >= crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION)
@@ -1401,7 +1422,7 @@ pub(crate) fn model_calls(
                     ControlTarget::Direct { address } => {
                         preserves.get(address).copied().unwrap_or(0)
                     }
-                    _ => import_api.and_then(|api| api.preserves).unwrap_or(0),
+                    _ => import_api.as_ref().and_then(|api| api.preserves).unwrap_or(0),
                 });
             instruction.effects[position] = Effect::AbiCall {
                 target,
